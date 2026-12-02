@@ -20,6 +20,7 @@ pub(super) struct HitAreas {
     pub command_run: Rect,
     pub command_cancel: Rect,
     pub output: Rect,
+    pub export: Rect,
     pub explorer: Rect,
     pub workspace: Rect,
     pub pane_bodies: [Rect; 3],
@@ -92,6 +93,44 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 s,
                 &app.snapshot.scopes,
                 !app.output.is_empty(),
+            );
+        }
+        Mode::Export { path, choice } => {
+            let rect = center(overlay, 68, 9);
+            f.render_widget(Clear, rect);
+            let body =
+                panel(" Export JSON ", true).padding(Padding::horizontal(dialog_inset(rect.width)));
+            let inner = body.inner(rect);
+            f.render_widget(body, rect);
+            let path_width = usize::from(inner.width.saturating_sub(7));
+            let tail: String = path
+                .chars()
+                .rev()
+                .take(path_width)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::raw(format!("File: {tail}▏")),
+                    Line::raw(format!(
+                        "Content: {}",
+                        [
+                            "Global inventory",
+                            "Current scope and descendants",
+                            "Selected object",
+                            "Scoped traffic only"
+                        ][*choice as usize]
+                    )),
+                    Line::raw("Tab: content   Ctrl-U: clear   Enter: export   Esc: cancel"),
+                    Line::styled(
+                        "Creates a new file; existing files are never replaced.",
+                        theme::MUTED,
+                    ),
+                ])
+                .wrap(Wrap { trim: false }),
+                inner,
             );
         }
         Mode::Command(cmd) => {
@@ -590,6 +629,7 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         if short { " : Cmd " } else { " Command " },
         Style::default(),
     );
+    app.hit.export = toolbar_item(f, area, &mut x, " Export ", Style::default());
     app.hit.output = toolbar_item(f, area, &mut x, " Output ", Style::default());
     if area.right().saturating_sub(x) >= 7 {
         let label = if app.workspace.views.len() == 2 {
@@ -788,6 +828,7 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             ("c a s w d i", "Open an operation"),
             (":", "Open the native command bar"),
             ("j, r", "Toggle JSON or refresh now"),
+            ("e", "Export JSON"),
             ("Esc, q, Ctrl-C", "Close menu or exit"),
         ],
     ];

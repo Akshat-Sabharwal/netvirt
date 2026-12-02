@@ -1,20 +1,37 @@
 use crate::model::{Edge, Link, Snapshot};
+use serde::Serialize;
 use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MOTION: Duration = Duration::from_millis(850);
+const MAX_TRANSFERS: usize = 2048;
+
+#[derive(Serialize)]
+pub(super) struct Transfer {
+    pub edge: Edge,
+    pub a_ifindex: i64,
+    pub b_ifindex: i64,
+    pub observed_at_unix_ms: u64,
+    pub a_to_b_packets: u64,
+    pub b_to_a_packets: u64,
+}
 
 #[derive(Default)]
 pub(super) struct Traffic {
     edges: HashMap<Edge, [Option<Instant>; 2]>,
+    transfers: VecDeque<Transfer>,
 }
 
 impl Traffic {
     pub fn update(&mut self, previous: &Snapshot, current: &Snapshot, now: Instant) {
         let old = endpoints(previous);
         let new = endpoints(current);
+        let observed_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         self.edges.retain(|edge, directions| {
             current.edges.contains(edge)
                 && directions
@@ -37,23 +54,36 @@ impl Traffic {
             let Some([a_tx, a_rx]) = delta(&edge.a_scope, &edge.a) else {
                 continue;
             };
-            let active = match edge.kind.as_str() {
+            let packets = match edge.kind.as_str() {
                 "veth" => {
                     let Some([b_tx, b_rx]) = delta(&edge.b_scope, &edge.b) else {
                         continue;
                     };
-                    [a_tx > 0 && b_rx > 0, b_tx > 0 && a_rx > 0]
+                    [a_tx.min(b_rx), b_tx.min(a_rx)]
                 }
                 // A bridge master does not count all forwarded traffic. Its port does.
-                "bridge" | "master" => [a_rx > 0, a_tx > 0],
+                "bridge" | "master" => [a_rx, a_tx],
                 // The VLAN device's counters distinguish this attachment on the parent.
-                "vlan" => [a_tx > 0, a_rx > 0],
-                _ => [false, false],
+                "vlan" => [a_tx, a_rx],
+                _ => [0, 0],
             };
-            if active.iter().any(|on| *on) {
+            if packets != [0, 0] {
+                if self.transfers.len() == MAX_TRANSFERS {
+                    self.transfers.pop_front();
+                }
+                self.transfers.push_back(Transfer {
+                    edge: edge.clone(),
+                    a_ifindex: new[&(edge.a_scope.as_str(), edge.a.as_str())].index,
+                    b_ifindex: new
+                        .get(&(edge.b_scope.as_str(), edge.b.as_str()))
+                        .map_or(-1, |link| link.index),
+                    observed_at_unix_ms,
+                    a_to_b_packets: packets[0],
+                    b_to_a_packets: packets[1],
+                });
                 let directions = self.edges.entry(edge.clone()).or_default();
-                for (direction, on) in active.into_iter().enumerate() {
-                    if on
+                for (direction, count) in packets.into_iter().enumerate() {
+                    if count > 0
                         && directions[direction]
                             .is_none_or(|time| now.duration_since(time) >= MOTION)
                     {
@@ -62,6 +92,10 @@ impl Traffic {
                 }
             }
         }
+    }
+
+    pub fn transfers(&self) -> impl DoubleEndedIterator<Item = &Transfer> {
+        self.transfers.iter()
     }
 
     pub fn progress(&self, edge: &Edge, now: Instant) -> [Option<f32>; 2] {

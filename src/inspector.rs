@@ -62,6 +62,7 @@ pub(super) fn describe(app: &App) -> Description {
                     property(b, format!("{} / {}", edge.b_scope, edge.b)),
                 ]);
             }
+            activity(&mut lines, app, |candidate| candidate == edge);
             lines
         }
         Node::Links => {
@@ -187,6 +188,10 @@ fn link_details(
         lines.extend(json_lines(&link.raw));
         return lines;
     }
+    activity(&mut lines, app, |edge| {
+        (edge.a_scope == scope.name && edge.a == link.name)
+            || (edge.b_scope == scope.name && edge.b == link.name)
+    });
     let admin = if link.admin_up { "UP" } else { "DOWN" };
     lines.extend([
         property_value("Admin", Span::styled(admin, theme::link_state(admin))),
@@ -270,6 +275,63 @@ fn link_details(
         }
     }
     lines
+}
+
+fn activity(
+    lines: &mut Vec<Line<'static>>,
+    app: &App,
+    matches: impl Fn(&crate::model::Edge) -> bool,
+) {
+    section(lines, "Packet activity · counter estimates");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let mut found = false;
+    for transfer in app
+        .traffic
+        .transfers()
+        .rev()
+        .filter(|t| {
+            let current_index = |scope: &str, name: &str| {
+                app.snapshot
+                    .scopes
+                    .iter()
+                    .find(|s| s.name == scope)
+                    .and_then(|s| s.links.iter().find(|l| l.name == name))
+                    .map(|l| l.index)
+            };
+            matches(&t.edge)
+                && current_index(&t.edge.a_scope, &t.edge.a) == Some(t.a_ifindex)
+                && current_index(&t.edge.b_scope, &t.edge.b) == Some(t.b_ifindex)
+                && now.saturating_sub(t.observed_at_unix_ms) <= 5_000
+        })
+        .take(5)
+    {
+        found = true;
+        lines.push(Line::raw(format!(
+            "{} / {} → {} / {}: {} packets",
+            transfer.edge.a_scope,
+            transfer.edge.a,
+            transfer.edge.b_scope,
+            transfer.edge.b,
+            transfer.a_to_b_packets
+        )));
+        lines.push(Line::raw(format!(
+            "{} / {} → {} / {}: {} packets",
+            transfer.edge.b_scope,
+            transfer.edge.b,
+            transfer.edge.a_scope,
+            transfer.edge.a,
+            transfer.b_to_a_packets
+        )));
+    }
+    if !found {
+        lines.push(Line::styled(
+            "Idle · no recent observed transfers",
+            theme::MUTED,
+        ));
+    }
 }
 
 fn config_list(

@@ -2,6 +2,7 @@ mod action_ui;
 mod actions;
 mod diagram;
 mod explorer;
+mod export;
 mod inspector;
 mod model;
 mod namespaces;
@@ -115,6 +116,7 @@ enum Mode {
     Tour(tour::Tour),
     Actions(Wizard),
     Command(String),
+    Export { path: String, choice: u8 },
 }
 impl CanvasFocus {
     fn contains(&self, scope: &Scope) -> bool {
@@ -1012,6 +1014,12 @@ impl App {
                     self.scroll = 0;
                 }
                 KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
+                KeyCode::Char('e') => {
+                    self.mode = Mode::Export {
+                        path: "network-export.json".into(),
+                        choice: 0,
+                    }
+                }
                 KeyCode::Tab | KeyCode::BackTab => {
                     self.workspace.focus_next(k.code == KeyCode::BackTab)
                 }
@@ -1098,6 +1106,37 @@ impl App {
                 KeyCode::Enter if self.workspace.focused_view() != View::Inspector => self.follow(),
                 _ => {}
             },
+            Mode::Export {
+                mut path,
+                mut choice,
+            } => {
+                match k.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Tab => choice = (choice + 1) % 4,
+                    KeyCode::Backspace => {
+                        path.pop();
+                    }
+                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        path.clear()
+                    }
+                    KeyCode::Enter if k.kind == KeyEventKind::Press => {
+                        let data = export::document(self, choice);
+                        match export::save(std::path::Path::new(&path), &data) {
+                            Ok(()) => self.toast(format!("Exported to {path}")),
+                            Err(error) => {
+                                self.toast(format!("Export failed: {error}"));
+                                self.mode = Mode::Export { path, choice };
+                            }
+                        }
+                        return false;
+                    }
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        path.push(c)
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::Export { path, choice };
+            }
             Mode::PanePicker { pane, mut item } => {
                 match k.code {
                     KeyCode::Esc => return false,
@@ -1348,6 +1387,11 @@ impl App {
                     self.mode = Mode::Tour(tour::Tour::default());
                 } else if down && self.hit.command.contains(point) {
                     self.mode = Mode::Command(String::new());
+                } else if down && self.hit.export.contains(point) {
+                    self.mode = Mode::Export {
+                        path: "network-export.json".into(),
+                        choice: 0,
+                    };
                 } else if down && self.hit.output.contains(point) {
                     self.open_output();
                 } else if down && self.hit.pane_count.contains(point) {
@@ -1437,6 +1481,9 @@ impl App {
                     self.link_name(),
                 );
                 self.advance_wizard(wizard, next);
+            }
+            Mode::Export { path, choice } => {
+                self.mode = Mode::Export { path, choice };
             }
             Mode::Command(text) => {
                 if down && self.hit.command_run.contains(point) {

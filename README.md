@@ -31,6 +31,10 @@ Use **Create → Namespace → Create namespace group** to create an empty direc
 
 Click a route marked `↗` in Inspector to open its details and reveal it in Network Explorer. Topology highlights the route's output interfaces and their connections. Moving dots on connections indicate activity inferred from sampled interface counters. Veth activity uses both endpoints, and bridge or VLAN activity uses the attached port or VLAN device.
 
+Inspector shows recent directional packet counts and an idle state for selected interfaces and connections. Counts are inferred from sampled interface counters, not packet captures; the bounded history records observed nonzero deltas.
+
+Press `e` or click **Export** to save JSON. The default path is `network-export.json`; edit it (or press `Ctrl-U` to clear it), press `Tab` to choose global inventory, the current topology scope, the selected object, or scoped traffic only, and press `Enter` to write. Scoped exports include the selected namespace or group and descendants; in All namespaces view they use the active namespace. Traffic includes connections with at least one endpoint in scope. Files are created with restricted permissions and existing paths are never overwritten.
+
 **Network Explorer** is the expandable list of interfaces, routes, and policy rules for the active namespace. Use `←` and `→` to collapse or expand a section and `Enter` to follow a peer or route to its interface. Press `j` to toggle raw JSON in Inspector. Interface state is green for `UP`, red for `DOWN`, and neutral when undetermined. IP addresses and prefixes are cyan, gateways (`via`) are magenta, and interface fields such as `dev` are blue.
 
 Click a pane title or press `p` to choose a view for the focused pane. Choosing a view already visible swaps the panes. Click **+ Pane** or press `Shift+P` to toggle a third pane for the remaining view. `Tab` changes focus. Drag a divider or use `Alt` with `←` / `→` to resize. On narrow terminals, the panes stack and the dividers move vertically.

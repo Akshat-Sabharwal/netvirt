@@ -1278,3 +1278,35 @@ fn toast_expires_without_clearing_a_newer_status() {
     fixture.app.poll();
     assert_eq!(fixture.app.status, "New status");
 }
+
+#[test]
+fn export_choices_respect_scope_selection_and_narrow_keyboard_access() {
+    let mut fixture = Fixture::new();
+    let app = &mut fixture.app;
+    app.snapshot.scopes = vec![scope("lab"), scope("lab.child"), scope("other")];
+    app.ns = 0;
+    app.canvas_focus = CanvasFocus::Namespace {
+        name: "lab".into(),
+        process: false,
+    };
+    let scoped = export::document(app, 1);
+    assert_eq!(scoped["inventory"]["scopes"].as_array().unwrap().len(), 2);
+    let traffic = export::document(app, 3);
+    assert!(traffic.get("inventory").is_none());
+    app.canvas_deselected = true;
+    assert!(export::document(app, 2)["selected"].is_null());
+    app.canvas_focus = CanvasFocus::Overview;
+    assert_eq!(
+        export::document(app, 1)["inventory"]["scopes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fixture.key(KeyCode::Char('e'));
+    assert!(frame(&mut fixture.app, 50, 16)
+        .join("\n")
+        .contains("Export JSON"));
+    fixture.key(KeyCode::Tab);
+    assert!(matches!(fixture.app.mode, Mode::Export { choice: 1, .. }));
+}
