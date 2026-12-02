@@ -1,0 +1,1690 @@
+mod action_ui;
+mod actions;
+mod diagram;
+mod explorer;
+mod inspector;
+mod model;
+mod namespaces;
+mod privilege;
+mod routing;
+mod system;
+mod theme;
+mod tour;
+mod traffic;
+mod ui;
+mod watch;
+mod workspace;
+use action_ui::{Next, Wizard};
+use actions::Verb;
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use explorer::{Node, Row};
+use model::{Scope, Snapshot};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Position, Rect},
+    Terminal,
+};
+use std::{
+    collections::HashSet,
+    env, io,
+    os::unix::process::CommandExt,
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+use system::NamespaceChange;
+use watch::NetworkWatch;
+use workspace::{View, Workspace};
+
+enum Done {
+    Snapshot(Snapshot),
+    Output(String, bool, Option<NamespaceChange>),
+}
+
+struct Worker {
+    refresh: Sender<()>,
+    commands: Sender<Vec<String>>,
+    results: Receiver<Done>,
+    threads: [thread::JoinHandle<()>; 2],
+}
+
+impl Worker {
+    fn start() -> Self {
+        let (refresh, observations) = mpsc::channel();
+        let (commands, jobs) = mpsc::channel::<Vec<String>>();
+        let (done, results) = mpsc::channel();
+
+        // Observe other terminals even while a command is running.
+        let inventory_done = done.clone();
+        let observer = thread::spawn(move || {
+            while observations.recv().is_ok() {
+                if inventory_done
+                    .send(Done::Snapshot(system::inventory()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let runner = thread::spawn(move || {
+            while let Ok(args) = jobs.recv() {
+                let shown = shell_words::join(&args);
+                let result = system::run(&args, Duration::from_secs(25));
+                let success = result.is_ok();
+                let change = success.then(|| system::namespace_change(&args)).flatten();
+                let text = match result {
+                    Ok(s) if s.is_empty() => "Completed successfully.".into(),
+                    Ok(s) | Err(s) => s,
+                };
+                if done
+                    .send(Done::Output(format!("$ {shown}\n{text}"), success, change))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            refresh,
+            commands,
+            results,
+            threads: [observer, runner],
+        }
+    }
+
+    fn finish(self) {
+        system::stop_worker_commands();
+        drop(self.refresh);
+        drop(self.commands);
+        drop(self.results);
+        for thread in self.threads {
+            let _ = thread.join();
+        }
+    }
+}
+
+enum Mode {
+    Normal,
+    PanePicker { pane: usize, item: usize },
+    NamespacePicker { topology: bool },
+    Shortcuts { scroll: usize },
+    Tour(tour::Tour),
+    Actions(Wizard),
+    Command(String),
+}
+struct App {
+    snapshot: Snapshot,
+    ns: usize,
+    selected: Node,
+    explorer: Vec<Row>,
+    explorer_scroll: usize,
+    collapsed: HashSet<Node>,
+    show_output: bool,
+    picker: usize,
+    picker_group: Option<String>,
+    picker_all: bool,
+    scroll: u16,
+    raw: bool,
+    workspace: Workspace,
+    diagram: diagram::Diagram,
+    folders: namespaces::Folders,
+    canvas_focus: CanvasFocus,
+    traffic: traffic::Traffic,
+    camera: Option<diagram::Camera>,
+    canvas_drag: Option<CanvasDrag>,
+    reveal_diagram: bool,
+    mode: Mode,
+    select_created: Option<String>,
+    output: String,
+    status: String,
+    busy: bool,
+    refreshing: bool,
+    refresh_due: Instant,
+    watch: Option<NetworkWatch>,
+    network_changed: bool,
+    initial_scope: Option<String>,
+    demo: bool,
+    worker: Worker,
+    refresh_after_command: bool,
+    pending_command_status: Option<&'static str>,
+    hit: ui::HitAreas,
+}
+
+#[derive(Default)]
+enum CanvasFocus {
+    #[default]
+    Overview,
+    Namespace {
+        name: String,
+        process: bool,
+    },
+    Group(String),
+}
+
+struct CanvasDrag {
+    button: MouseButton,
+    last: Position,
+    moved: bool,
+}
+
+impl App {
+    fn new(snapshot: Snapshot, demo: bool, initial_scope: Option<String>, worker: Worker) -> Self {
+        let folders = namespaces::Folders::default();
+        let diagram = diagram::Diagram::new(
+            &snapshot,
+            diagram::Zoom::default(),
+            &folders.names,
+            diagram::ScopeView::All,
+        );
+        let mut app = Self {
+            snapshot,
+            ns: 0,
+            selected: Node::Namespace,
+            explorer: Vec::new(),
+            explorer_scroll: 0,
+            collapsed: default_collapsed(),
+            show_output: false,
+            picker: 0,
+            picker_group: None,
+            picker_all: false,
+            scroll: 0,
+            raw: false,
+            workspace: Workspace::default(),
+            diagram,
+            folders,
+            canvas_focus: CanvasFocus::default(),
+            traffic: traffic::Traffic::default(),
+            camera: None,
+            canvas_drag: None,
+            reveal_diagram: true,
+            mode: Mode::Normal,
+            select_created: None,
+            output: String::new(),
+            status: String::new(),
+            busy: false,
+            refreshing: false,
+            refresh_due: Instant::now(),
+            watch: None,
+            network_changed: false,
+            initial_scope,
+            demo,
+            worker,
+            refresh_after_command: false,
+            pending_command_status: None,
+            hit: ui::HitAreas::default(),
+        };
+        if demo {
+            if let Some(index) = app.initial_scope.take().and_then(|name| {
+                app.snapshot
+                    .scopes
+                    .iter()
+                    .position(|scope| scope.name == name)
+            }) {
+                app.ns = index;
+                app.pin_scope(index);
+                app.reset_canvas();
+            }
+        }
+        app.rebuild_explorer();
+        app
+    }
+
+    fn scope(&self) -> &Scope {
+        &self.snapshot.scopes[self.ns.min(self.snapshot.scopes.len() - 1)]
+    }
+    fn link_name(&self) -> &str {
+        let name = match &self.selected {
+            Node::Link(name) => name,
+            _ => return "",
+        };
+        self.scope()
+            .links
+            .iter()
+            .find(|link| link.name == *name)
+            .map(|link| link.name.as_str())
+            .unwrap_or("")
+    }
+
+    fn refresh(&mut self, manual: bool) {
+        if self.demo || self.refreshing {
+            return;
+        }
+        if manual {
+            self.status = "Refreshing inventory…".into();
+        }
+        self.refreshing = self.worker.refresh.send(()).is_ok();
+    }
+
+    fn execute(&mut self, args: Vec<String>) -> bool {
+        if self.demo {
+            self.status = "Demo mode · network commands are disabled".into();
+            return false;
+        }
+        if self.busy {
+            self.status = "Another command is running".into();
+            return false;
+        }
+        let command = shell_words::join(&args);
+        self.status = format!("Running: {command}");
+        self.output = format!("$ {command}\nRunning…");
+        self.show_output = true;
+        self.scroll = 0;
+        self.busy = self.worker.commands.send(args).is_ok();
+        if !self.busy {
+            self.status = "Command worker unavailable".into();
+        }
+        self.busy
+    }
+
+    fn poll(&mut self) {
+        self.network_changed |= self.watch.as_mut().is_some_and(NetworkWatch::changed);
+        while let Ok(done) = self.worker.results.try_recv() {
+            match done {
+                Done::Snapshot(snapshot) => {
+                    self.update_snapshot(snapshot);
+                    if !self.refresh_after_command {
+                        if let Some(status) = self.pending_command_status.take() {
+                            self.status = status.into();
+                            self.busy = false;
+                            self.select_new_namespace();
+                        }
+                        self.select_created = None;
+                    }
+                    self.refreshing = false;
+                    self.refresh_due = if self.refresh_after_command {
+                        Instant::now()
+                    } else {
+                        Instant::now() + Duration::from_secs(1)
+                    };
+                    self.refresh_after_command = false;
+                    if self.status == "Refreshing inventory…" {
+                        self.status = "Inventory updated".into();
+                    }
+                }
+                Done::Output(output, success, change) => {
+                    self.output = output;
+                    self.pending_command_status = Some(if success {
+                        "Command finished"
+                    } else {
+                        "Command failed · see Output"
+                    });
+                    self.status = "Updating inventory after command…".into();
+                    self.refresh_after_command = self.refreshing;
+                    self.refresh_due = Instant::now();
+                    match change {
+                        Some(NamespaceChange::Created(name)) => {
+                            self.select_created = Some(name);
+                        }
+                        Some(NamespaceChange::Deleted(name))
+                            if !self.scope().current && self.scope().name == name =>
+                        {
+                            self.return_to_process_namespace();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !self.refreshing && (self.network_changed || Instant::now() >= self.refresh_due) {
+            self.network_changed = false;
+            self.refresh(false);
+        }
+    }
+
+    fn update_snapshot(&mut self, snapshot: Snapshot) {
+        let previous = self.scope();
+        let scope_id = (previous.name.clone(), previous.current);
+        let pending_choice = self
+            .snapshot
+            .scopes
+            .get(self.picker)
+            .map(|scope| scope.name.clone());
+        let previous_entry = match self.selected {
+            Node::Route(i) => previous.routes.get(i).cloned(),
+            Node::Rule(i) => previous.rules.get(i).cloned(),
+            _ => None,
+        };
+
+        self.traffic
+            .update(&self.snapshot, &snapshot, Instant::now());
+        self.snapshot = snapshot;
+        if let Err(error) = self.folders.refresh() {
+            self.status = format!("Could not load namespace groups: {error}");
+        }
+        if let Some(watch) = &mut self.watch {
+            watch.sync(&self.snapshot);
+        }
+        let scope = self.snapshot.scopes.iter().position(|scope| {
+            scope.current == scope_id.1 && (scope.current || scope.name == scope_id.0)
+        });
+        if let Some(name) = self.initial_scope.take() {
+            if let Some(index) = self
+                .snapshot
+                .scopes
+                .iter()
+                .position(|scope| scope.name == name)
+            {
+                self.ns = index;
+                self.pin_scope(index);
+                self.camera = None;
+            } else {
+                self.ns = scope.unwrap_or(0);
+            }
+        } else if let Some(scope) = scope {
+            self.ns = scope;
+        } else {
+            let pending = self.editing();
+            self.return_to_process_namespace();
+            if pending {
+                self.status = format!(
+                    "Namespace {} disappeared. Pending input was closed.",
+                    scope_id.0
+                );
+            }
+        }
+        if let Some(name) = pending_choice {
+            self.picker = self
+                .snapshot
+                .scopes
+                .iter()
+                .position(|scope| scope.name == name)
+                .unwrap_or(self.ns);
+        }
+        if self
+            .picker_group
+            .as_ref()
+            .is_some_and(|name| !self.group_exists(name))
+        {
+            self.picker_group = None;
+        }
+        self.selected = match self.selected {
+            Node::Route(_) => previous_entry
+                .and_then(|entry| self.scope().routes.iter().position(|route| *route == entry))
+                .map(Node::Route)
+                .unwrap_or(Node::Routes),
+            Node::Rule(_) => previous_entry
+                .and_then(|entry| self.scope().rules.iter().position(|rule| *rule == entry))
+                .map(Node::Rule)
+                .unwrap_or(Node::Rules),
+            _ => self.selected.clone(),
+        };
+        self.rebuild_explorer();
+        self.rebuild_diagram();
+    }
+
+    fn editing(&self) -> bool {
+        matches!(self.mode, Mode::Actions(_) | Mode::Command(_))
+    }
+
+    fn return_to_process_namespace(&mut self) {
+        let index = self
+            .snapshot
+            .scopes
+            .iter()
+            .position(|scope| scope.current)
+            .unwrap_or(0);
+        self.switch_after_change(index);
+    }
+
+    fn select_new_namespace(&mut self) {
+        let Some(name) = &self.select_created else {
+            return;
+        };
+        if let Some(index) = self
+            .snapshot
+            .scopes
+            .iter()
+            .position(|scope| !scope.current && scope.name == *name)
+        {
+            self.status = format!("Selected namespace {name}");
+            self.select_created = None;
+            self.switch_after_change(index);
+        }
+    }
+
+    fn switch_after_change(&mut self, index: usize) {
+        if self.editing() {
+            self.mode = Mode::Normal;
+        }
+        if matches!(self.mode, Mode::NamespacePicker { topology: false }) {
+            self.picker = index;
+            self.picker_all = false;
+            self.picker_group = None;
+        }
+        self.select_scope(index, None);
+    }
+
+    fn rebuild_explorer(&mut self) {
+        self.explorer = explorer::rows(
+            &self.snapshot,
+            self.scope(),
+            &self.collapsed,
+            &self.folders.names,
+        );
+        let present = match &self.selected {
+            Node::Connection(edge) => self.snapshot.edges.contains(edge),
+            Node::NamespaceGroup(name) => self.group_exists(name),
+            node => self.explorer.iter().any(|row| row.node == *node),
+        };
+        if !present {
+            self.selected = Node::Namespace;
+            self.scroll = 0;
+        }
+    }
+
+    fn explorer_index(&self) -> usize {
+        self.explorer
+            .iter()
+            .position(|row| row.node == self.selected)
+            .unwrap_or(0)
+    }
+
+    fn select_node(&mut self, node: Node) {
+        self.selected = node;
+        self.show_output = false;
+        self.scroll = 0;
+        self.reveal_diagram = true;
+        let section = match self.selected {
+            Node::Route(_) => Some(Node::Routes),
+            Node::Rule(_) => Some(Node::Rules),
+            _ => None,
+        };
+        let opened_section = section.is_some_and(|section| self.collapsed.remove(&section));
+        let opened_root = matches!(
+            self.selected,
+            Node::Addresses | Node::Routes | Node::Rules | Node::Route(_) | Node::Rule(_)
+        ) && self.collapsed.remove(&Node::Namespace);
+        if opened_root || opened_section {
+            self.rebuild_explorer();
+        }
+    }
+
+    fn select_scope(&mut self, index: usize, interface: Option<String>) {
+        self.ns = index;
+        self.collapsed = default_collapsed();
+        self.explorer_scroll = 0;
+        self.select_node(interface.map(Node::Link).unwrap_or(Node::Namespace));
+        self.rebuild_explorer();
+    }
+
+    fn open_picker(&mut self, topology: bool) {
+        let current = if topology {
+            self.canvas_choice()
+        } else {
+            match &self.canvas_focus {
+                CanvasFocus::Group(name) => Some(namespaces::Choice::Group(name.clone())),
+                _ => Some(namespaces::Choice::Namespace(self.ns)),
+            }
+        };
+        self.picker = self.ns;
+        self.set_picker_choice(current);
+        self.mode = Mode::NamespacePicker { topology };
+    }
+
+    fn picker_choice(&self) -> Option<namespaces::Choice> {
+        (!self.picker_all).then(|| {
+            self.picker_group
+                .as_ref()
+                .map_or(namespaces::Choice::Namespace(self.picker), |name| {
+                    namespaces::Choice::Group(name.clone())
+                })
+        })
+    }
+
+    fn set_picker_choice(&mut self, choice: Option<namespaces::Choice>) {
+        self.picker_all = choice.is_none();
+        self.picker_group = match choice {
+            Some(namespaces::Choice::Namespace(index)) => {
+                self.picker = index;
+                None
+            }
+            Some(namespaces::Choice::Group(name)) => Some(name),
+            None => None,
+        };
+    }
+
+    fn step_namespace_picker(&mut self, delta: i32, topology: bool) {
+        let mut order = Vec::new();
+        if topology {
+            order.push(None);
+        }
+        for group in namespaces::hierarchy(&self.snapshot.scopes, &self.folders.names) {
+            group.visit(0, &mut |entry, _| order.push(Some(entry.choice())));
+        }
+        let current = self.picker_choice();
+        let index = order
+            .iter()
+            .position(|choice| *choice == current)
+            .unwrap_or(0);
+        if let Some(choice) = order.get(step(index, delta, order.len())).cloned() {
+            self.set_picker_choice(choice);
+        }
+    }
+
+    fn scroll_shortcuts(&self, scroll: usize, delta: i32) -> usize {
+        step(
+            scroll.min(self.hit.shortcuts_max_scroll),
+            delta,
+            self.hit.shortcuts_max_scroll + 1,
+        )
+    }
+
+    fn open_namespace_choice(&mut self, choice: Option<namespaces::Choice>, focus: bool) {
+        match choice {
+            Some(namespaces::Choice::Namespace(index)) => {
+                self.select_scope(index, None);
+                if focus {
+                    self.focus_selection();
+                }
+            }
+            Some(namespaces::Choice::Group(name)) => {
+                self.select_node(Node::NamespaceGroup(name));
+                self.focus_selection();
+            }
+            None => self.show_all_namespaces(),
+        }
+    }
+
+    fn toggle_branch(&mut self) {
+        if self
+            .explorer
+            .get(self.explorer_index())
+            .is_none_or(|row| row.node != self.selected || row.toggle_column.is_none())
+        {
+            return;
+        }
+        if !self.collapsed.remove(&self.selected) {
+            self.collapsed.insert(self.selected.clone());
+        }
+        self.rebuild_explorer();
+    }
+
+    fn follow(&mut self) {
+        let target = match &self.selected {
+            Node::OtherNamespace(namespace) => Some((namespace.clone(), None)),
+            Node::Link(name) => explorer::peer(&self.snapshot, &self.scope().name, name)
+                .map(|(namespace, link)| (namespace.to_string(), Some(link.to_string()))),
+            Node::Route(index) => self.scope().routes.get(*index).and_then(|route| {
+                let interface = route["dev"].as_str()?;
+                self.scope()
+                    .links
+                    .iter()
+                    .any(|link| link.name == interface)
+                    .then(|| (self.scope().name.clone(), Some(interface.to_string())))
+            }),
+            _ => None,
+        };
+        if let Some((namespace, link)) = target {
+            if let Some(index) = self
+                .snapshot
+                .scopes
+                .iter()
+                .position(|scope| scope.name == namespace)
+            {
+                self.select_scope(index, link);
+            }
+        } else {
+            self.toggle_branch();
+        }
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        match self.workspace.focused_view() {
+            View::Inspector => {
+                self.scroll = (i32::from(self.scroll) + delta).clamp(0, i32::from(u16::MAX)) as u16;
+            }
+            View::Topology => self.pan_canvas(0, delta),
+            View::Explorer if !self.explorer.is_empty() => {
+                let index = step(self.explorer_index(), delta, self.explorer.len());
+                self.select_node(self.explorer[index].node.clone());
+            }
+            View::Explorer => {}
+        }
+    }
+
+    fn diagram_target(&self) -> diagram::Target {
+        if let Node::OtherNamespace(name) = &self.selected {
+            if let Some(index) = self
+                .snapshot
+                .scopes
+                .iter()
+                .position(|scope| scope.name == *name)
+            {
+                return diagram::Target::new(index, Node::Namespace);
+            }
+        }
+        if matches!(self.selected, Node::NamespaceGroup(_)) {
+            return diagram::Target::new(usize::MAX, self.selected.clone());
+        }
+        let node = match &self.selected {
+            Node::Routes | Node::Rules | Node::Addresses
+                if !matches!(self.canvas_focus, CanvasFocus::Overview) =>
+            {
+                self.selected.clone()
+            }
+            Node::Rule(_) if !matches!(self.canvas_focus, CanvasFocus::Overview) => Node::Rules,
+            Node::Rule(_)
+            | Node::Routes
+            | Node::Rules
+            | Node::Addresses
+            | Node::Links
+            | Node::Neighbors => Node::Namespace,
+            node => node.clone(),
+        };
+        diagram::Target::new(self.ns, node)
+    }
+
+    fn diagram_reveal_target(&self, selected: &diagram::Target) -> diagram::Target {
+        let Node::Route(index) = selected.node else {
+            return selected.clone();
+        };
+        let node = self
+            .scope()
+            .routes
+            .get(index)
+            .into_iter()
+            .flat_map(routing::devices)
+            .find(|dev| self.scope().links.iter().any(|link| link.name == *dev))
+            .map_or(Node::Namespace, |dev| Node::Link(dev.into()));
+        diagram::Target::new(selected.scope, node)
+    }
+
+    fn select_diagram(&mut self, target: diagram::Target, reveal: bool) {
+        if target.scope != self.ns && target.scope < self.snapshot.scopes.len() {
+            self.select_scope(target.scope, None);
+        }
+        self.select_node(target.node);
+        self.workspace.show_inspector();
+        self.reveal_diagram = reveal;
+    }
+
+    fn group_exists(&self, name: &str) -> bool {
+        !self
+            .snapshot
+            .scopes
+            .iter()
+            .any(|scope| !scope.current && scope.name == name)
+            && (self.folders.names.contains(name)
+                || self
+                    .folders
+                    .names
+                    .iter()
+                    .any(|folder| namespaces::is_child(folder, name))
+                || self
+                    .snapshot
+                    .scopes
+                    .iter()
+                    .any(|scope| !scope.current && namespaces::is_child(&scope.name, name)))
+    }
+
+    fn pinned_namespace(&self) -> Option<usize> {
+        let CanvasFocus::Namespace { name, process } = &self.canvas_focus else {
+            return None;
+        };
+        self.snapshot
+            .scopes
+            .iter()
+            .position(|scope| scope.current == *process && (*process || scope.name == *name))
+    }
+
+    fn pin_scope(&mut self, index: usize) {
+        let scope = &self.snapshot.scopes[index];
+        self.canvas_focus = CanvasFocus::Namespace {
+            name: scope.name.clone(),
+            process: scope.current,
+        };
+    }
+
+    fn canvas_choice(&self) -> Option<namespaces::Choice> {
+        match &self.canvas_focus {
+            CanvasFocus::Overview => None,
+            CanvasFocus::Namespace { .. } => {
+                self.pinned_namespace().map(namespaces::Choice::Namespace)
+            }
+            CanvasFocus::Group(name) => Some(namespaces::Choice::Group(name.clone())),
+        }
+    }
+
+    fn canvas_scope_name(&self) -> Option<&str> {
+        match &self.canvas_focus {
+            CanvasFocus::Namespace { .. } => self
+                .pinned_namespace()
+                .map(|index| self.snapshot.scopes[index].name.as_str()),
+            CanvasFocus::Group(name) => Some(name),
+            CanvasFocus::Overview => None,
+        }
+    }
+
+    fn scope_view(&self) -> diagram::ScopeView<'_> {
+        match &self.canvas_focus {
+            CanvasFocus::Overview => diagram::ScopeView::All,
+            CanvasFocus::Namespace { .. } => self
+                .pinned_namespace()
+                .map_or(diagram::ScopeView::All, diagram::ScopeView::Namespace),
+            CanvasFocus::Group(name) => diagram::ScopeView::Group(name),
+        }
+    }
+
+    fn rebuild_diagram(&mut self) {
+        match &self.canvas_focus {
+            CanvasFocus::Namespace { name, process } if self.pinned_namespace().is_none() => {
+                self.canvas_focus = if !*process && self.group_exists(name) {
+                    CanvasFocus::Group(name.clone())
+                } else {
+                    CanvasFocus::Overview
+                };
+                self.camera = None;
+            }
+            CanvasFocus::Group(name) if !self.group_exists(name) => {
+                if let Some(index) = self
+                    .snapshot
+                    .scopes
+                    .iter()
+                    .position(|scope| !scope.current && scope.name == *name)
+                {
+                    self.pin_scope(index);
+                } else {
+                    self.canvas_focus = CanvasFocus::Overview;
+                }
+                self.camera = None;
+            }
+            _ => {}
+        }
+        self.diagram = diagram::Diagram::new(
+            &self.snapshot,
+            self.diagram.zoom,
+            &self.folders.names,
+            self.scope_view(),
+        );
+    }
+
+    fn reset_canvas(&mut self) {
+        self.camera = None;
+        self.reveal_diagram = true;
+        self.rebuild_diagram();
+    }
+
+    fn focus_selection(&mut self) {
+        match self.selected.clone() {
+            Node::NamespaceGroup(name) => self.canvas_focus = CanvasFocus::Group(name),
+            Node::OtherNamespace(name) => {
+                if let Some(index) = self
+                    .snapshot
+                    .scopes
+                    .iter()
+                    .position(|scope| scope.name == name)
+                {
+                    self.select_scope(index, None);
+                }
+                self.pin_scope(self.ns);
+            }
+            _ => self.pin_scope(self.ns),
+        }
+        self.reset_canvas();
+    }
+
+    fn toggle_canvas_focus(&mut self) {
+        if matches!(self.canvas_focus, CanvasFocus::Overview) {
+            self.focus_selection();
+        } else {
+            self.show_all_namespaces();
+        }
+    }
+
+    fn show_all_namespaces(&mut self) {
+        self.canvas_focus = CanvasFocus::Overview;
+        self.reset_canvas();
+        self.reveal_diagram = false;
+    }
+
+    fn wizard(&self, verb: Verb) -> Wizard {
+        let group = if let CanvasFocus::Group(name) = &self.canvas_focus {
+            Some(name.as_str())
+        } else {
+            None
+        };
+        Wizard::new(verb).in_group(group)
+    }
+
+    fn pan_canvas(&mut self, dx: i32, dy: i32) {
+        if let Some(camera) = &mut self.camera {
+            self.diagram.pan(camera, self.hit.canvas, dx, dy);
+            self.reveal_diagram = false;
+        }
+    }
+
+    fn zoom_canvas(&mut self, action: diagram::ZoomAction, point: Option<Position>) {
+        use diagram::ZoomAction;
+        let area = self.hit.canvas;
+        if area.is_empty() {
+            return;
+        }
+        let step = match action {
+            ZoomAction::Out => -1,
+            ZoomAction::In => 1,
+            ZoomAction::Fit => {
+                self.diagram = diagram::Diagram::fit(
+                    &self.snapshot,
+                    area,
+                    &self.folders.names,
+                    self.scope_view(),
+                );
+                self.camera = Some(self.diagram.centered(area));
+                self.reveal_diagram = false;
+                return;
+            }
+        };
+        let level = self.diagram.zoom.step(step);
+        if level == self.diagram.zoom {
+            return;
+        }
+        let anchor = point
+            .unwrap_or_else(|| Position::new(area.x + area.width / 2, area.y + area.height / 2));
+        let next = diagram::Diagram::new(
+            &self.snapshot,
+            level,
+            &self.folders.names,
+            self.scope_view(),
+        );
+        let target = self
+            .hit
+            .diagram
+            .at(anchor)
+            .and_then(|index| self.diagram.target(index));
+        let camera = self.camera.unwrap_or_else(|| self.diagram.centered(area));
+        self.camera = Some(next.anchored_camera(&self.diagram, camera, area, anchor, target));
+        self.diagram = next;
+        self.reveal_diagram = false;
+    }
+
+    fn open_pane_picker(&mut self, pane: usize) {
+        let item = View::ALL
+            .iter()
+            .position(|view| *view == self.workspace.views[pane])
+            .unwrap_or(0);
+        self.mode = Mode::PanePicker { pane, item };
+    }
+
+    fn focus_browser(&mut self) {
+        if self.workspace.focused_view() == View::Inspector {
+            self.workspace.focus_next(false);
+        }
+    }
+
+    fn back_in_explorer(&mut self) {
+        let row = &self.explorer[self.explorer_index()];
+        if row.node != self.selected {
+            self.select_node(Node::Namespace);
+        } else if !self.collapsed.contains(&self.selected) && row.toggle_column.is_some() {
+            self.toggle_branch();
+        } else if let Some(parent) = row.parent.clone() {
+            self.select_node(parent);
+        }
+    }
+
+    fn key(&mut self, k: event::KeyEvent) -> bool {
+        if k.kind == KeyEventKind::Release {
+            return false;
+        }
+        self.canvas_drag = None;
+        if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            return true;
+        }
+        let mode = std::mem::replace(&mut self.mode, Mode::Normal);
+        let verb = match k.code {
+            KeyCode::Char(key) if k.kind == KeyEventKind::Press && k.modifiers.is_empty() => {
+                Verb::ALL.into_iter().find(|verb| verb.shortcut() == key)
+            }
+            _ => None,
+        };
+        if let Some(verb) = verb.filter(|_| {
+            matches!(&mode, Mode::Normal)
+                || matches!(&mode, Mode::Actions(wizard) if !wizard.configuring())
+        }) {
+            self.mode = Mode::Actions(self.wizard(verb));
+            return false;
+        }
+        match mode {
+            Mode::Normal => match k.code {
+                KeyCode::Char('q') => return true,
+                KeyCode::Char('r') => self.refresh(true),
+                KeyCode::Char('n') => self.open_picker(false),
+                KeyCode::Char('p') => self.open_pane_picker(self.workspace.focused),
+                KeyCode::Char('P') if k.kind == KeyEventKind::Press => {
+                    self.workspace.toggle_third()
+                }
+                KeyCode::Char('?') => self.mode = Mode::Shortcuts { scroll: 0 },
+                KeyCode::Char('t') if k.kind == KeyEventKind::Press => {
+                    self.mode = Mode::Tour(tour::Tour::default())
+                }
+                KeyCode::Char('j') => {
+                    self.raw = !self.raw;
+                    self.scroll = 0;
+                }
+                KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.workspace.focus_next(k.code == KeyCode::BackTab)
+                }
+                KeyCode::Left if k.modifiers.contains(KeyModifiers::ALT) => {
+                    self.workspace.resize_by(self.hit.workspace, -5)
+                }
+                KeyCode::Right if k.modifiers.contains(KeyModifiers::ALT) => {
+                    self.workspace.resize_by(self.hit.workspace, 5)
+                }
+                KeyCode::Up => self.move_selection(-1),
+                KeyCode::Down => self.move_selection(1),
+                KeyCode::PageUp => self.move_selection(-10),
+                KeyCode::PageDown => self.move_selection(10),
+                KeyCode::Left | KeyCode::Right
+                    if self.workspace.focused_view() == View::Topology =>
+                {
+                    let dx = if k.code == KeyCode::Left { -3 } else { 3 };
+                    self.pan_canvas(dx, 0);
+                }
+                KeyCode::Char('+' | '=') if self.workspace.focused_view() == View::Topology => {
+                    self.zoom_canvas(diagram::ZoomAction::In, None);
+                }
+                KeyCode::Char('-') if self.workspace.focused_view() == View::Topology => {
+                    self.zoom_canvas(diagram::ZoomAction::Out, None);
+                }
+                KeyCode::Char('0') if self.workspace.focused_view() == View::Topology => {
+                    self.zoom_canvas(diagram::ZoomAction::Fit, None);
+                }
+                KeyCode::Char('f') if self.workspace.focused_view() == View::Topology => {
+                    self.toggle_canvas_focus()
+                }
+                KeyCode::Backspace
+                    if self.workspace.focused_view() == View::Topology
+                        && !matches!(self.canvas_focus, CanvasFocus::Overview) =>
+                {
+                    self.toggle_canvas_focus()
+                }
+                KeyCode::Char('[' | ']') if self.workspace.focused_view() == View::Topology => {
+                    let delta = if k.code == KeyCode::Char('[') { -1 } else { 1 };
+                    if let Some(target) = self.diagram.next(&self.diagram_target(), delta).cloned()
+                    {
+                        self.select_diagram(target, true);
+                    }
+                }
+                KeyCode::Home if self.workspace.focused_view() == View::Topology => {
+                    let target = diagram::Target::new(self.ns, Node::Namespace);
+                    if let Some(camera) = &mut self.camera {
+                        self.diagram.reveal(camera, self.hit.canvas, &target);
+                    }
+                }
+                KeyCode::Left if self.workspace.focused_view() == View::Explorer => {
+                    self.back_in_explorer()
+                }
+                KeyCode::Right if self.workspace.focused_view() == View::Explorer => {
+                    if self.collapsed.contains(&self.selected) {
+                        self.toggle_branch();
+                    } else if self
+                        .explorer
+                        .get(self.explorer_index() + 1)
+                        .is_some_and(|row| row.parent.as_ref() == Some(&self.selected))
+                    {
+                        self.move_selection(1);
+                    } else {
+                        self.follow();
+                    }
+                }
+                KeyCode::Char('1') => self.select_root_section(Node::Namespace),
+                KeyCode::Char('2') => self.select_root_section(Node::Routes),
+                KeyCode::Char('3') => self.select_root_section(Node::Rules),
+                KeyCode::Char('4') => self.open_output(),
+                KeyCode::Esc => {
+                    self.focus_browser();
+                    self.select_node(self.selected.clone());
+                }
+                KeyCode::Enter
+                    if self.workspace.focused_view() == View::Topology
+                        && matches!(
+                            self.selected,
+                            Node::Namespace | Node::OtherNamespace(_) | Node::NamespaceGroup(_)
+                        ) =>
+                {
+                    self.focus_selection()
+                }
+                KeyCode::Enter if self.workspace.focused_view() != View::Inspector => self.follow(),
+                _ => {}
+            },
+            Mode::PanePicker { pane, mut item } => {
+                match k.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Enter if k.kind == KeyEventKind::Press => {
+                        self.workspace.set_view(pane, View::ALL[item]);
+                        return false;
+                    }
+                    KeyCode::Up => item = step(item, -1, View::ALL.len()),
+                    KeyCode::Down => item = step(item, 1, View::ALL.len()),
+                    KeyCode::Home => item = 0,
+                    KeyCode::End => item = View::ALL.len() - 1,
+                    _ => {}
+                }
+                self.mode = Mode::PanePicker { pane, item };
+            }
+            Mode::NamespacePicker { topology } => match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    self.open_namespace_choice(
+                        self.picker_choice(),
+                        topology || k.modifiers.contains(KeyModifiers::SHIFT),
+                    );
+                }
+                _ => {
+                    let delta = match k.code {
+                        KeyCode::Up => -1,
+                        KeyCode::Down => 1,
+                        KeyCode::PageUp => -8,
+                        KeyCode::PageDown => 8,
+                        KeyCode::Home => i32::MIN,
+                        KeyCode::End => i32::MAX,
+                        _ => 0,
+                    };
+                    self.step_namespace_picker(delta, topology);
+                    self.mode = Mode::NamespacePicker { topology };
+                }
+            },
+            Mode::Shortcuts { scroll } => {
+                let delta = match k.code {
+                    KeyCode::Esc | KeyCode::Char('?') => return false,
+                    KeyCode::Up => -1,
+                    KeyCode::Down => 1,
+                    KeyCode::PageUp => -8,
+                    KeyCode::PageDown => 8,
+                    _ => 0,
+                };
+                self.mode = Mode::Shortcuts {
+                    scroll: self.scroll_shortcuts(scroll, delta),
+                };
+            }
+            Mode::Tour(mut tour) => {
+                let keep = match k.code {
+                    KeyCode::Esc => false,
+                    KeyCode::Left | KeyCode::Backspace => {
+                        tour.back();
+                        true
+                    }
+                    KeyCode::Right | KeyCode::Enter if k.kind == KeyEventKind::Press => {
+                        tour.advance()
+                    }
+                    KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                        let delta = match k.code {
+                            KeyCode::Up => -1,
+                            KeyCode::Down => 1,
+                            KeyCode::PageUp => -8,
+                            _ => 8,
+                        };
+                        tour.scroll(delta, self.hit.tour.max_scroll);
+                        true
+                    }
+                    _ => true,
+                };
+                if keep {
+                    self.mode = Mode::Tour(tour);
+                }
+            }
+            Mode::Actions(mut wizard) => {
+                let next = wizard.key(
+                    k,
+                    &self.hit.wizard,
+                    self.scope(),
+                    &self.snapshot.scopes,
+                    self.link_name(),
+                );
+                self.advance_wizard(wizard, next);
+            }
+            Mode::Command(mut s) => {
+                match k.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Backspace => {
+                        s.pop();
+                    }
+                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => s.clear(),
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => s.push(c),
+                    KeyCode::Enter if k.kind == KeyEventKind::Press => {
+                        self.run_native(s);
+                        return false;
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::Command(s);
+            }
+        }
+        false
+    }
+    fn select_root_section(&mut self, node: Node) {
+        self.collapsed.remove(&Node::Namespace);
+        self.rebuild_explorer();
+        self.select_node(node);
+        self.focus_browser();
+        self.workspace.show_inspector();
+    }
+
+    fn open_output(&mut self) {
+        self.show_output = true;
+        self.workspace.focused = self.workspace.show_inspector();
+        self.scroll = 0;
+    }
+
+    fn advance_wizard(&mut self, wizard: Wizard, next: Next) {
+        match next {
+            Next::Stay => self.mode = Mode::Actions(wizard),
+            Next::Close => {}
+            Next::Output => self.open_output(),
+            Next::Run(args) => {
+                if !self.execute(args) {
+                    self.mode = Mode::Actions(wizard);
+                }
+            }
+            Next::GroupEdit { name, create } => {
+                let result = if create
+                    && self
+                        .snapshot
+                        .scopes
+                        .iter()
+                        .any(|scope| !scope.current && scope.name == name)
+                {
+                    Err("A network namespace already uses that name".into())
+                } else {
+                    self.folders.edit(&name, create)
+                };
+                self.mode = match result {
+                    Ok(()) => {
+                        if create {
+                            self.select_node(Node::NamespaceGroup(name.clone()));
+                            self.canvas_focus = CanvasFocus::Group(name.clone());
+                        }
+                        self.status = format!(
+                            "{} namespace group {name}",
+                            if create { "Created" } else { "Removed" }
+                        );
+                        self.rebuild_explorer();
+                        self.reset_canvas();
+                        Mode::Normal
+                    }
+                    Err(error) => {
+                        self.status = error;
+                        Mode::Actions(wizard)
+                    }
+                };
+            }
+        }
+    }
+
+    fn run_native(&mut self, text: String) {
+        match system::command(self.scope(), &text) {
+            Ok(args) => {
+                if self.execute(args) {
+                    return;
+                }
+            }
+            Err(error) => self.status = error,
+        }
+        self.mode = Mode::Command(text);
+    }
+
+    fn paste(&mut self, text: &str) {
+        let input = match &mut self.mode {
+            Mode::Command(command) => command,
+            Mode::Actions(wizard) => {
+                let Some(input) = wizard.text_input() else {
+                    return;
+                };
+                input
+            }
+            _ => return,
+        };
+        input.extend(text.chars().filter_map(|character| {
+            if character.is_control() {
+                character.is_whitespace().then_some(' ')
+            } else {
+                Some(character)
+            }
+        }));
+    }
+    fn mouse(&mut self, m: event::MouseEvent) {
+        let down = m.kind == MouseEventKind::Down(MouseButton::Left);
+        let wheel = match m.kind {
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            _ => 0,
+        };
+        let point = Position::new(m.column, m.row);
+        if self.drag_canvas(point, m.kind) {
+            return;
+        }
+        if let Some(divider) = self.workspace.dragging {
+            if matches!(
+                m.kind,
+                MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+            ) {
+                self.workspace.resize_at(self.hit.workspace, divider, point);
+                if m.kind == MouseEventKind::Up(MouseButton::Left) {
+                    self.workspace.dragging = None;
+                }
+                return;
+            }
+        }
+        let mode = std::mem::replace(&mut self.mode, Mode::Normal);
+        if let Some(verb) = self
+            .hit
+            .operation_at(point)
+            .filter(|_| down && matches!(&mode, Mode::Normal | Mode::Actions(_)))
+        {
+            self.mode = match mode {
+                Mode::Actions(wizard) if wizard.verb() == verb => Mode::Actions(wizard),
+                _ => Mode::Actions(self.wizard(verb)),
+            };
+            return;
+        }
+        match mode {
+            Mode::Normal => {
+                if down && self.hit.namespace.contains(point) {
+                    self.open_picker(false);
+                } else if down && self.hit.topology_scope.contains(point) {
+                    if let Some(index) = self
+                        .workspace
+                        .views
+                        .iter()
+                        .position(|view| *view == View::Topology)
+                    {
+                        self.workspace.focused = index;
+                        self.open_picker(true);
+                    }
+                } else if down && self.hit.shortcuts.contains(point) {
+                    self.mode = Mode::Shortcuts { scroll: 0 };
+                } else if down && self.hit.tour_button.contains(point) {
+                    self.mode = Mode::Tour(tour::Tour::default());
+                } else if down && self.hit.command.contains(point) {
+                    self.mode = Mode::Command(String::new());
+                } else if down && self.hit.output.contains(point) {
+                    self.open_output();
+                } else if down && self.hit.pane_count.contains(point) {
+                    self.workspace.toggle_third();
+                } else if let Some(divider) = self
+                    .hit
+                    .dividers
+                    .iter()
+                    .position(|bounds| down && bounds.contains(point))
+                {
+                    self.workspace.dragging = Some(divider);
+                } else if let Some(pane) = self
+                    .hit
+                    .pane_titles
+                    .iter()
+                    .position(|area| down && area.contains(point))
+                {
+                    self.open_pane_picker(pane);
+                } else if let Some(pane) = self
+                    .hit
+                    .pane_bodies
+                    .iter()
+                    .position(|area| area.contains(point))
+                {
+                    self.mouse_pane(pane, point, m, down, wheel);
+                }
+            }
+            Mode::PanePicker { pane, item } => {
+                if down && self.hit.popup_rows.contains(point) {
+                    let index = usize::from(m.row - self.hit.popup_rows.y);
+                    if let Some(view) = View::ALL.get(index) {
+                        self.workspace.set_view(pane, *view);
+                    }
+                } else if let Some(other) = self
+                    .hit
+                    .pane_titles
+                    .iter()
+                    .position(|area| down && area.contains(point))
+                {
+                    if other != pane {
+                        self.open_pane_picker(other);
+                    }
+                } else if !down {
+                    self.mode = Mode::PanePicker {
+                        pane,
+                        item: step(item, wheel, View::ALL.len()),
+                    };
+                }
+            }
+            Mode::NamespacePicker { topology } => {
+                if down && self.hit.popup_rows.contains(point) {
+                    let row = usize::from(m.row - self.hit.popup_rows.y);
+                    if let Some(choice) = self.hit.namespace_choices.get(row).cloned() {
+                        self.open_namespace_choice(
+                            choice,
+                            topology || m.modifiers.contains(KeyModifiers::SHIFT),
+                        );
+                    } else {
+                        self.mode = Mode::NamespacePicker { topology };
+                    }
+                } else if !down {
+                    self.step_namespace_picker(wheel, topology);
+                    self.mode = Mode::NamespacePicker { topology };
+                }
+            }
+            Mode::Shortcuts { scroll } => {
+                if !down || self.hit.popup_rows.contains(point) {
+                    self.mode = Mode::Shortcuts {
+                        scroll: self.scroll_shortcuts(scroll, wheel),
+                    };
+                }
+            }
+            Mode::Tour(mut tour) => {
+                if wheel != 0 {
+                    tour.scroll(wheel, self.hit.tour.max_scroll);
+                }
+                if !down || tour.click(point, &self.hit.tour) {
+                    self.mode = Mode::Tour(tour);
+                }
+            }
+            Mode::Actions(mut wizard) => {
+                let next = wizard.mouse(
+                    (point, down, wheel),
+                    &self.hit.wizard,
+                    self.scope(),
+                    &self.snapshot.scopes,
+                    self.link_name(),
+                );
+                self.advance_wizard(wizard, next);
+            }
+            Mode::Command(text) => {
+                if down && self.hit.command_run.contains(point) {
+                    self.run_native(text);
+                } else if !down || !self.hit.command_cancel.contains(point) {
+                    self.mode = Mode::Command(text);
+                }
+            }
+        }
+    }
+
+    fn drag_canvas(&mut self, point: Position, kind: MouseEventKind) -> bool {
+        let (button, released) = match kind {
+            MouseEventKind::Drag(button) => (button, false),
+            MouseEventKind::Up(button) => (button, true),
+            MouseEventKind::Down(_) => {
+                self.canvas_drag = None;
+                return false;
+            }
+            _ => return false,
+        };
+        let Some(drag) = self
+            .canvas_drag
+            .as_mut()
+            .filter(|drag| drag.button == button)
+        else {
+            return false;
+        };
+        let dx = i32::from(drag.last.x) - i32::from(point.x);
+        let dy = i32::from(drag.last.y) - i32::from(point.y);
+        drag.moved |= dx != 0 || dy != 0;
+        drag.last = point;
+        let click = released && !drag.moved && button == MouseButton::Left;
+        if released {
+            self.canvas_drag = None;
+        }
+        if dx != 0 || dy != 0 {
+            self.pan_canvas(dx, dy);
+        } else if click {
+            if let Some(target) = self
+                .hit
+                .diagram
+                .at(point)
+                .and_then(|index| self.diagram.target(index))
+                .cloned()
+            {
+                self.select_diagram(target, false);
+            }
+        }
+        true
+    }
+
+    fn mouse_pane(
+        &mut self,
+        pane: usize,
+        point: Position,
+        m: event::MouseEvent,
+        down: bool,
+        wheel: i32,
+    ) {
+        let horizontal = match m.kind {
+            MouseEventKind::ScrollLeft => -1,
+            MouseEventKind::ScrollRight => 1,
+            _ if m.modifiers.contains(KeyModifiers::SHIFT) => wheel,
+            _ => 0,
+        };
+        let grab = down || m.kind == MouseEventKind::Down(MouseButton::Middle);
+        if !grab && wheel == 0 && horizontal == 0 {
+            return;
+        }
+        self.workspace.focused = pane;
+        match self.workspace.focused_view() {
+            View::Topology => {
+                if grab {
+                    if down && self.hit.canvas_focus.contains(point) {
+                        self.toggle_canvas_focus();
+                    } else if let Some(action) = self.hit.zoom_at(point).filter(|_| down) {
+                        self.zoom_canvas(action, None);
+                    } else if let MouseEventKind::Down(button) = m.kind {
+                        if self.hit.canvas.contains(point) {
+                            self.canvas_drag = Some(CanvasDrag {
+                                button,
+                                last: point,
+                                moved: false,
+                            });
+                        }
+                    }
+                } else if self.hit.canvas.contains(point)
+                    && wheel != 0
+                    && m.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    let action = if wheel < 0 {
+                        diagram::ZoomAction::In
+                    } else {
+                        diagram::ZoomAction::Out
+                    };
+                    self.zoom_canvas(action, Some(point));
+                } else if self.hit.canvas.contains(point) {
+                    let (dx, dy) = if horizontal == 0 {
+                        (0, wheel * 3)
+                    } else {
+                        (horizontal * 4, 0)
+                    };
+                    self.pan_canvas(dx, dy);
+                }
+            }
+            View::Explorer if down => {
+                let index = self.explorer_scroll + usize::from(point.y - self.hit.explorer.y);
+                if let Some(row) = self.explorer.get(index) {
+                    let toggle =
+                        row.toggle_column == Some(usize::from(point.x - self.hit.explorer.x));
+                    let follow = row.node == self.selected
+                        && matches!(
+                            row.node,
+                            Node::Link(_) | Node::OtherNamespace(_) | Node::Route(_)
+                        );
+                    self.select_node(row.node.clone());
+                    if toggle {
+                        self.toggle_branch();
+                    }
+                    if follow {
+                        self.follow();
+                    }
+                }
+            }
+            View::Inspector if down => {
+                if let Some((_, index)) = self
+                    .hit
+                    .inspector_routes
+                    .iter()
+                    .find(|(bounds, _)| bounds.contains(point))
+                {
+                    self.select_node(Node::Route(*index));
+                }
+            }
+            _ => self.move_selection(wheel),
+        }
+    }
+}
+fn offset(selected: usize, height: u16) -> usize {
+    selected.saturating_sub(height.saturating_sub(3) as usize)
+}
+fn center(area: Rect, width: u16, height: u16) -> Rect {
+    let w = area.width.saturating_sub(2).min(width);
+    let h = area.height.saturating_sub(2).min(height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+fn step(index: usize, delta: i32, length: usize) -> usize {
+    index
+        .saturating_add_signed(delta as isize)
+        .min(length.saturating_sub(1))
+}
+
+fn default_collapsed() -> HashSet<Node> {
+    [Node::Routes, Node::Rules].into()
+}
+
+fn main() -> io::Result<()> {
+    let mut demo = false;
+    let mut snapshot = false;
+    let mut sudo = false;
+    let mut initial_scope = None;
+    let mut arguments = env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--help" | "-h" => {
+                println!("vis-virt-net [--sudo] [--namespace NAME] [--demo] [--snapshot]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n\nRoot privileges are required.");
+                return Ok(());
+            }
+            "--demo" => demo = true,
+            "--snapshot" => snapshot = true,
+            "--sudo" => sudo = true,
+            "--namespace" => {
+                initial_scope = Some(arguments.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--namespace requires a name")
+                })?)
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Unknown option {argument}. See --help."),
+                ))
+            }
+        }
+    }
+    if !privilege::is_root() {
+        if !sudo {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "vis-virt-net requires root privileges. Run with sudo or pass --sudo.",
+            ));
+        }
+        let mut command = privilege::sudo()?;
+        if demo {
+            command.arg("--demo");
+        }
+        if snapshot {
+            command.arg("--snapshot");
+        }
+        if let Some(name) = &initial_scope {
+            command.args(["--namespace", name]);
+        }
+        return Err(command.exec());
+    }
+    if snapshot {
+        let inventory = if demo {
+            model::demo()
+        } else {
+            system::inventory()
+        };
+        println!("{}", serde_json::to_string_pretty(&inventory)?);
+        return Ok(());
+    }
+    let initial = if demo {
+        model::demo()
+    } else {
+        Snapshot {
+            scopes: vec![Scope {
+                name: "current".into(),
+                current: true,
+                ..Scope::default()
+            }],
+            ..Snapshot::default()
+        }
+    };
+    let mut app = App::new(initial, demo, initial_scope, Worker::start());
+    if !demo {
+        app.watch = Some(NetworkWatch::new());
+    }
+    app.refresh(true);
+    if !demo {
+        app.folders = namespaces::Folders::persistent("/var/lib/vis-virt-net/groups");
+        if let Err(error) = app.folders.refresh() {
+            app.status = format!("Could not load namespace groups: {error}");
+        }
+        app.rebuild_explorer();
+        app.rebuild_diagram();
+    }
+    let result = terminal_loop(&mut app);
+    app.worker.finish();
+    result
+}
+
+fn terminal_loop(app: &mut App) -> io::Result<()> {
+    let _mode = TerminalMode::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    loop {
+        app.poll();
+        terminal.draw(|frame| ui::ui(frame, app))?;
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(key) if app.key(key) => return Ok(()),
+            Event::Mouse(mouse) => app.mouse(mouse),
+            Event::Paste(text) => app.paste(&text),
+            _ => {}
+        }
+    }
+}
+
+struct TerminalMode;
+
+impl TerminalMode {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mode = Self;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            event::EnableMouseCapture,
+            event::EnableBracketedPaste
+        )?;
+        Ok(mode)
+    }
+}
+
+impl Drop for TerminalMode {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            event::DisableBracketedPaste,
+            event::DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+#[cfg(test)]
+mod app_tests;

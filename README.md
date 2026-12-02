@@ -1,0 +1,80 @@
+# vis-virt-net
+
+A Linux terminal workspace for inspecting and building virtual networks with native iproute2 tools. Browse the live topology, configure links and routing, and inspect the underlying kernel attributes.
+
+## Run
+
+The app requires a recent stable Rust toolchain and Linux `iproute2` for `ip`. The Ping action uses the system's `ping` executable.
+
+```sh
+cargo build --release --locked
+sudo ./target/release/vis-virt-net
+sudo ./target/release/vis-virt-net --demo
+sudo ./target/release/vis-virt-net --snapshot
+```
+
+Root privileges are required at startup. Passing `--sudo` to the binary invokes sudo before opening the workspace, using your existing sudo policy. Pass `--namespace NAME` to select a namespace at startup. The inspector shows permission errors per namespace. Commands use closed stdin, a 25-second deadline, and bounded output.
+
+## Controls
+
+Open the **Namespace** picker with `n` or click it in the top bar. **Tour** (`t`) walks through building and testing a two-namespace lab. **Keys** (`?`) lists shortcuts.
+
+**Topology** places interface nodes inside namespace frames. The line legend distinguishes veth pairs, bridge ports, VLAN parents, and other master attachments. Click a namespace, interface, or connection to open its details in **Inspector**. Press `2` for routes, `3` for rules, or browse them in **Network Explorer**.
+
+Use **Scope** next to the Topology title to choose a namespace or group. You can also select a frame and press `f` or `Enter`. In a scoped canvas, descendant namespaces appear as separate blocks and observed links connect them. Blocks also show clickable counts for addresses (`IP`), routes (`RT`), and policy rules (`RP`). You can inspect a child without leaving the parent scope. Choose **All namespaces** in the dropdown or press `Backspace` to return to the overview. The navbar's **Namespace** picker selects the command namespace. `Shift+Enter` in that picker also changes the canvas scope in terminals that support the chord.
+
+Drag the canvas, use the arrow keys, or scroll to pan. Hold `Shift` while scrolling to pan sideways. The zoom buttons, `+` / `−`, or `Ctrl` + scroll step between 10% and 100%. Blocks and the space between them shrink as you zoom out. Summary badges disappear below 90%, interface names become state markers below 50%, and below 30% the canvas shows namespace names and connections, with markers at the link endpoints. **Fit** (`0`) frames the visible scope at the largest level that fits. Use `[` / `]` to select objects by keyboard and `Home` to bring the active namespace into view.
+
+Use periods in namespace names to build groups. For example, `lab.router.wan` appears inside `lab` and `router` in the namespace picker, Network Explorer, and Topology. If the `lab.router` handle exists, its interfaces and its child names appear in the same frame. Otherwise, `router` is a visual group. Use the full dotted name for `ip netns` commands.
+
+Use **Create → Namespace → Create namespace group** to create an empty directory-like group. Groups are workspace metadata saved under `/var/lib/vis-virt-net/groups`. Select the group in the namespace picker to focus it. The create form pre-fills that group's dotted prefix for new namespaces and groups. **Remove namespace group** removes the saved marker. Child namespace names can still imply the group.
+
+Click a route marked `↗` in Inspector to open its details and reveal it in Network Explorer. Topology highlights the route's output interfaces and their connections. Moving dots on connections indicate activity inferred from sampled interface counters. Veth activity uses both endpoints, and bridge or VLAN activity uses the attached port or VLAN device.
+
+**Network Explorer** is the expandable list of interfaces, routes, and policy rules for the active namespace. Use `←` and `→` to collapse or expand a section and `Enter` to follow a peer or route to its interface. Press `j` to toggle raw JSON in Inspector. Interface state is green for `UP`, red for `DOWN`, and neutral when undetermined. IP addresses and prefixes are cyan, gateways (`via`) are magenta, and interface fields such as `dev` are blue.
+
+Click a pane title or press `p` to choose a view for the focused pane. Choosing a view already visible swaps the panes. Click **+ Pane** or press `Shift+P` to toggle a third pane for the remaining view. `Tab` changes focus. Drag a divider or use `Alt` with `←` / `→` to resize. On narrow terminals, the panes stack and the dividers move vertically.
+
+Namespace registry changes and kernel notifications for links, addresses, routes, and rules trigger a background inventory refresh. A roughly one-second poll covers changes without a notification. `r` requests a refresh. `q` or `Ctrl-C` quits.
+
+Use the bottom operation tiles or their shortcuts. Each tile shows its icon, shortcut, and a short description. **Create** `c`, **Add** `a`, **Set** `s`, **Connect** `w`, **Remove** `d`, and **Inspect** `i` open the resource picker directly. Choose a resource and an action. Edit values inline in **Options**. Click a row or use `Tab` or `↑` / `↓` to focus a field. Click a choice or cycle it with `←` / `→`. Type into text fields and use `Ctrl-U` to clear them. The preview below the modal updates with each edit. Press `Enter` or click **Run** to submit. `Esc` goes back.
+
+Submitting a guided action returns to the workspace. Press `4` or click **Output** in the toolbar to see the last result.
+
+Use **Create** for namespaces, bridges, veth pairs, dummy links, and VLAN interfaces. Use **Set** for link state, aliases, MTU, renaming, bridge spanning tree, route replacement, or IP forwarding. **Connect** attaches interfaces to bridges or moves them across namespaces. **Inspect** includes ping, route lookup, neighbor caches, link counters, and the nftables ruleset.
+
+`:` opens the native command bar. It parses quoted arguments and passes them directly to `ip`, `bridge`, `tc`, `nft`, `ping`, `ping6`, or `sysctl`. Commands use the selected namespace by default. Explicit `ip -n NAME` overrides that scope, and registry commands such as `ip netns add` operate globally. The command preview shows the resolved namespace before you press `Enter`. Use Ping to measure reachability and Route lookup to see the kernel's routing decision. For a router namespace, the scoped command `sysctl -w net.ipv4.ip_forward=1` enables IPv4 forwarding.
+
+## Example lab
+
+1. Create namespace `blue` with Create → Namespace → Create namespace. The workspace switches to `blue` after creation.
+2. Create a veth pair, choosing the process namespace for one endpoint and `blue` for the other. Select each namespace and set its endpoint up. Add addresses such as `10.42.0.1/24` and `10.42.0.2/24` to the respective interfaces.
+3. From `blue`, use Ping to test `10.42.0.1`. Use Route lookup to inspect a route decision. Add a route or an IPv4/IPv6 policy rule with the corresponding action. The rule form accepts priority, source, destination, and table.
+4. Delete the namespace or links when finished. Deleting the active namespace switches back to the app process's namespace, shown as `current` by default. Namespace deletion removes the named handle. Processes that hold the namespace can keep it alive.
+
+Linux network namespaces are flat. Inventory covers the process's current namespace and named handles in the `ip netns` registry. A veth edge requires reciprocal peer evidence and a compatible namespace ID mapping. Unmapped or ambiguous peers appear as unresolved. Inventory reads links, routes, and rules separately, so concurrent changes can appear at the next refresh. Use `nft list ruleset` in the command bar for firewall policy.
+
+## Tests
+
+Run the Rust test suite on Linux with `cargo test --locked`. It covers action arguments, command execution and validation, topology inference, terminal interaction, and CLI permissions. The tests use fixtures and do not change your network configuration.
+
+For live kernel and terminal coverage, build a test image and run the Docker harness. It requires Python 3, tmux, and Docker. The harness starts a disposable container with its own network namespace and removes it when finished.
+
+```sh
+docker build -t vis-virt-net-test - <<'DOCKER'
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends iproute2 iputils-ping
+DOCKER
+cargo build --locked
+python3 tests/live_linux.py
+```
+
+## Code layout
+
+- `system.rs` reads iproute2 JSON and runs bounded native commands.
+- `model.rs` describes the inventory and resolves topology edges.
+- `actions.rs` defines operations and fields and translates them into native commands. `action_ui.rs` renders the action wizard.
+- `diagram.rs` lays out the topology canvas. `explorer.rs` builds the expandable inventory tree.
+- `watch.rs` watches the namespace registry and listens to iproute2 network events.
+- `inspector.rs` and `routing.rs` format component details.
+- `main.rs` handles input and workers. `workspace.rs` manages the pane split, `ui.rs` renders the workspace, and `privilege.rs` invokes sudo.

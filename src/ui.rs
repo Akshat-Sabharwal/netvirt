@@ -1,0 +1,820 @@
+use super::{
+    action_ui, center, diagram, offset, theme, tour, workspace::View, App, CanvasFocus, Mode,
+};
+use crate::actions::Verb;
+use ratatui::{
+    layout::{Constraint, Layout, Margin, Position, Rect},
+    style::Style,
+    text::{Line, Span},
+    widgets::{block::Padding, Block, BorderType, Borders, Clear, Paragraph, Wrap},
+};
+
+#[derive(Default)]
+pub(super) struct HitAreas {
+    pub namespace: Rect,
+    pub shortcuts: Rect,
+    pub tour_button: Rect,
+    pub tour: tour::HitAreas,
+    operations: [Rect; Verb::ALL.len()],
+    pub command: Rect,
+    pub command_run: Rect,
+    pub command_cancel: Rect,
+    pub output: Rect,
+    pub explorer: Rect,
+    pub workspace: Rect,
+    pub pane_bodies: [Rect; 3],
+    pub pane_titles: [Rect; 3],
+    pub dividers: Vec<Rect>,
+    pub pane_count: Rect,
+    pub canvas: Rect,
+    pub canvas_focus: Rect,
+    pub topology_scope: Rect,
+    pub shortcuts_max_scroll: usize,
+    zoom_buttons: [Rect; 3],
+    pub diagram: diagram::Hits,
+    pub popup_rows: Rect,
+    pub namespace_choices: Vec<Option<crate::namespaces::Choice>>,
+    pub inspector_routes: Vec<(Rect, usize)>,
+    pub wizard: action_ui::HitAreas,
+}
+
+impl HitAreas {
+    pub(super) fn operation_at(&self, point: Position) -> Option<Verb> {
+        Verb::ALL
+            .into_iter()
+            .zip(self.operations)
+            .find_map(|(verb, bounds)| bounds.contains(point).then_some(verb))
+    }
+
+    pub(super) fn zoom_at(&self, point: Position) -> Option<diagram::ZoomAction> {
+        use diagram::ZoomAction::{Fit, In, Out};
+        [Out, In, Fit]
+            .into_iter()
+            .zip(self.zoom_buttons)
+            .find_map(|(action, bounds)| bounds.contains(point).then_some(action))
+    }
+}
+
+pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
+    let area = f.area();
+    app.hit = HitAreas::default();
+    let slots = operation_slots(area);
+    let rows = slots.last().copied().map_or(0, Rect::bottom);
+    let [bar, workspace, status, operations] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(0),
+        Constraint::Length(u16::from(!app.status.is_empty())),
+        Constraint::Length(rows),
+    ])
+    .areas(area);
+    navbar(f, app, bar);
+    operation_bar(f, app, operations, slots);
+    draw_workspace(f, app, workspace);
+    if status.height > 0 {
+        f.render_widget(
+            Paragraph::new(app.status.as_str()).style(theme::MUTED),
+            status.inner(Margin::new(u16::from(status.width >= 10), 0)),
+        );
+    }
+    let overlay = Rect::new(area.x, area.y, area.width, status.y.saturating_sub(area.y));
+    let s = app.scope();
+    match &app.mode {
+        Mode::Normal => {}
+        Mode::PanePicker { pane, item } => pane_picker(f, app, overlay, *pane, *item),
+        Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
+        Mode::Shortcuts { scroll } => shortcuts(f, app, overlay, *scroll),
+        Mode::Tour(state) => app.hit.tour = tour::render(f, overlay, state),
+        Mode::Actions(wizard) => {
+            app.hit.wizard = action_ui::render(
+                f,
+                overlay,
+                wizard,
+                s,
+                &app.snapshot.scopes,
+                !app.output.is_empty(),
+            );
+        }
+        Mode::Command(cmd) => {
+            let (run, cancel) = native_command(f, overlay, s, cmd);
+            app.hit.command_run = run;
+            app.hit.command_cancel = cancel;
+        }
+    }
+}
+
+fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    app.hit.workspace = area;
+    let split = app.workspace.layout(area);
+    app.hit.dividers = split.dividers.clone();
+    for (index, divider) in split.dividers.into_iter().enumerate() {
+        draw_divider(
+            f,
+            divider,
+            split.stacked,
+            app.workspace.dragging == Some(index),
+        );
+    }
+    for (index, bounds) in split.panes.into_iter().enumerate() {
+        let view = app.workspace.views[index];
+        let label = match view {
+            View::Topology if bounds.width < 23 => "Topo",
+            View::Explorer if bounds.width < 23 => "Explorer",
+            View::Inspector if app.show_output && bounds.width >= 21 => "Command output",
+            _ => view.label(),
+        };
+        let title = format!(" {label} ▾ ");
+        let title_width = (Line::raw(&title).width() as u16).min(bounds.width.saturating_sub(2));
+        app.hit.pane_titles[index] = Rect::new(
+            bounds.x.saturating_add(1),
+            bounds.y,
+            title_width,
+            bounds.height.min(1),
+        );
+        let title = if view == View::Topology {
+            let remaining = bounds.width.saturating_sub(title_width + 2);
+            let scope = app.canvas_scope_name().unwrap_or("All");
+            let full = format!("Scope {scope} ▾ ");
+            let tab = if Line::raw(&full).width() <= usize::from(remaining) {
+                full
+            } else {
+                "Scope ▾".into()
+            };
+            let width = (Line::raw(&tab).width() as u16).min(remaining);
+            app.hit.topology_scope = Rect::new(
+                app.hit.pane_titles[index].right(),
+                bounds.y,
+                width,
+                bounds.height.min(1),
+            );
+            Line::from(vec![Span::raw(title), Span::styled(tab, theme::FOCUSED)])
+        } else {
+            Line::raw(title)
+        };
+        let mut frame = panel(title, app.workspace.focused == index);
+        if view != View::Topology {
+            let horizontal = u16::from(bounds.width >= 16);
+            let vertical = u16::from(bounds.height >= 16);
+            frame = frame.padding(Padding::symmetric(horizontal, vertical));
+        }
+        let body = frame.inner(bounds);
+        app.hit.pane_bodies[index] = body;
+        f.render_widget(frame, bounds);
+        match view {
+            View::Topology => draw_diagram(f, app, body),
+            View::Explorer => draw_explorer(f, app, body),
+            View::Inspector => draw_inspector(f, app, body),
+        }
+    }
+}
+
+fn draw_divider(f: &mut ratatui::Frame, divider: Rect, stacked: bool, dragging: bool) {
+    let style = Style::default().fg(if dragging {
+        theme::FOCUS
+    } else {
+        theme::BORDER
+    });
+    if !divider.is_empty() {
+        if stacked {
+            let mut grip = "─".repeat(divider.width as usize);
+            if divider.width >= 5 {
+                let midpoint = divider.width as usize / 2 * "─".len();
+                grip.replace_range(midpoint..midpoint + "─".len(), "↕");
+            }
+            f.render_widget(Line::styled(grip, style), divider);
+        } else {
+            for offset in 0..divider.height {
+                let symbol = if offset == divider.height / 2 {
+                    "↔"
+                } else if dragging {
+                    "│"
+                } else {
+                    " "
+                };
+                f.render_widget(
+                    Line::styled(symbol, style),
+                    Rect::new(divider.x, divider.y + offset, 1, 1),
+                );
+            }
+        }
+    }
+}
+
+fn draw_diagram(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let has_legend = area.height > 1;
+    let canvas = Rect::new(
+        area.x,
+        area.y,
+        area.width,
+        area.height - u16::from(has_legend),
+    );
+    app.hit.canvas = canvas;
+    let selected = app.diagram_target();
+    let reveal = app.diagram_reveal_target(&selected);
+    let camera = app
+        .camera
+        .get_or_insert_with(|| app.diagram.centered(canvas));
+    if std::mem::take(&mut app.reveal_diagram) {
+        app.diagram.reveal(camera, canvas, &reveal);
+    }
+    app.diagram.pan(camera, canvas, 0, 0);
+    app.hit.diagram = app
+        .diagram
+        .draw(f, canvas, *camera, &app.snapshot, &selected, &app.traffic);
+    if has_legend {
+        canvas_toolbar(f, app, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    }
+}
+
+fn canvas_toolbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    let area = area.inner(Margin::new(u16::from(area.width >= 32), 0));
+    let scale = if area.width < 20 {
+        format!("{}%", app.diagram.zoom.percent())
+    } else {
+        format!(" {}% ", app.diagram.zoom.percent())
+    };
+    let fit_label = if area.width < 20 { "[Fit]" } else { " [Fit]" };
+    let scope_control = if area.width < 29 {
+        ""
+    } else if matches!(app.canvas_focus, CanvasFocus::Overview) {
+        " [Focus]"
+    } else {
+        " [All]"
+    };
+    let controls = [
+        (Some(0), "[−]"),
+        (None, scale.as_str()),
+        (Some(1), "[+]"),
+        (Some(2), fit_label),
+        (None, scope_control),
+    ];
+    let control_width: u16 = controls
+        .iter()
+        .map(|(_, label)| Line::raw(*label).width() as u16)
+        .sum();
+    let mut x = area.right().saturating_sub(control_width).max(area.x);
+    let legend = Rect::new(area.x, area.y, x.saturating_sub(area.x + 1), 1);
+    let summary = match &app.selected {
+        crate::explorer::Node::Route(index) => app.scope().routes.get(*index).map(|route| {
+            let name = route["dst"].as_str().unwrap_or("default");
+            Line::styled(format!("Route {name}"), theme::FOCUSED)
+        }),
+        _ => match &app.canvas_focus {
+            CanvasFocus::Overview => None,
+            CanvasFocus::Namespace { .. } => app
+                .canvas_scope_name()
+                .map(|name| Line::styled(format!("Scope {name}"), theme::FOCUSED)),
+            CanvasFocus::Group(name) => Some(Line::styled(format!("Group {name}"), theme::FOCUSED)),
+        },
+    };
+    f.render_widget(
+        summary.unwrap_or_else(|| diagram::legend(legend.width)),
+        legend,
+    );
+    for (index, label) in controls {
+        let line = Line::styled(label, theme::HEADING);
+        let target = Rect::new(
+            x,
+            area.y,
+            (line.width() as u16).min(area.right().saturating_sub(x)),
+            1,
+        );
+        f.render_widget(line, target);
+        if let Some(index) = index {
+            app.hit.zoom_buttons[index] = target;
+        } else if label == scope_control && !scope_control.is_empty() {
+            app.hit.canvas_focus = target;
+        }
+        x = target.right();
+    }
+}
+
+fn draw_explorer(f: &mut ratatui::Frame, app: &mut App, rows: Rect) {
+    app.hit.explorer = rows;
+    let selected = app.explorer_index();
+    let lines = usize::from(rows.height);
+    app.explorer_scroll = app
+        .explorer_scroll
+        .min(app.explorer.len().saturating_sub(lines));
+    if selected < app.explorer_scroll {
+        app.explorer_scroll = selected;
+    } else if lines > 0 && selected >= app.explorer_scroll + lines {
+        app.explorer_scroll = selected + 1 - lines;
+    }
+    for (offset, row) in app
+        .explorer
+        .iter()
+        .skip(app.explorer_scroll)
+        .take(lines)
+        .enumerate()
+    {
+        let rect = Rect::new(rows.x, rows.y + offset as u16, rows.width, 1);
+        let mut line = row.line.clone();
+        if row.node == app.selected {
+            f.render_widget(Block::default().style(theme::SELECTED), rect);
+            line = line.style(theme::SELECTED);
+        }
+        f.render_widget(line, rect);
+    }
+}
+
+fn draw_inspector(f: &mut ratatui::Frame, app: &mut App, viewport: Rect) {
+    let (text, route_rows) = if app.show_output {
+        let lines = if app.output.is_empty() {
+            vec![Line::styled("No command output yet", theme::MUTED)]
+        } else {
+            app.output
+                .lines()
+                .map(|line| Line::raw(line.to_string()))
+                .collect()
+        };
+        (lines, Vec::new())
+    } else {
+        let details = crate::inspector::describe(app);
+        (details.lines, details.route_rows)
+    };
+    let mut route_bounds = Vec::new();
+    if !route_rows.is_empty() && viewport.width > 0 {
+        let mut row = 0;
+        let mut route_rows = route_rows.into_iter().peekable();
+        for (index, line) in text.iter().enumerate() {
+            let height = Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(viewport.width);
+            if let Some((_, route)) = route_rows.next_if(|(line, _)| *line == index) {
+                route_bounds.push((row, height, route));
+            }
+            row += height;
+            if route_rows.peek().is_none() {
+                break;
+            }
+        }
+    }
+    let body = Paragraph::new(text).wrap(Wrap { trim: false });
+    let maximum = body
+        .line_count(viewport.width)
+        .saturating_sub(usize::from(viewport.height));
+    app.scroll = app.scroll.min(maximum.min(u16::MAX as usize) as u16);
+    let first = usize::from(app.scroll);
+    let last = first + usize::from(viewport.height);
+    for (row, height, route) in route_bounds {
+        let start = row.max(first);
+        let end = (row + height).min(last);
+        if start < end {
+            app.hit.inspector_routes.push((
+                Rect::new(
+                    viewport.x,
+                    viewport.y + (start - first) as u16,
+                    viewport.width,
+                    (end - start) as u16,
+                ),
+                route,
+            ));
+        }
+    }
+    f.render_widget(body.scroll((app.scroll, 0)), viewport);
+}
+
+fn operation_slots(area: Rect) -> [Rect; Verb::ALL.len()] {
+    let width = area.width;
+    let count = Verb::ALL.len() as u16;
+    let columns = match width / 20 {
+        6.. => 6,
+        3..=5 => 3,
+        2 => 2,
+        _ => 1,
+    };
+    // Keep room for the topology and modal controls on short terminals.
+    let tile_height = (area.height.saturating_sub(13) / (count / columns)).min(4);
+    if width >= 20 && tile_height >= 3 {
+        let gap = u16::from(width / columns >= 24);
+        let tile_width = (width - gap * (columns - 1)) / columns;
+        return std::array::from_fn(|index| {
+            let index = index as u16;
+            let x = index % columns * (tile_width + gap);
+            let y = index / columns * tile_height;
+            let width = if index % columns == columns - 1 {
+                width - x
+            } else {
+                tile_width
+            };
+            Rect::new(x, y, width, tile_height)
+        });
+    }
+
+    let (mut x, mut y) = (0u16, 0u16);
+    Verb::ALL.map(|verb| {
+        let length = (verb.label().len() as u16 + 4).min(width);
+        if x > 0 && x.saturating_add(length) > width {
+            x = 0;
+            y += 1;
+        }
+        let slot = Rect::new(x, y, length, 1);
+        x = x.saturating_add(length).saturating_add(2);
+        slot
+    })
+}
+
+fn operation_bar(
+    f: &mut ratatui::Frame,
+    app: &mut App,
+    area: Rect,
+    slots: [Rect; Verb::ALL.len()],
+) {
+    let active = match &app.mode {
+        Mode::Actions(wizard) => Some(wizard.verb()),
+        _ => None,
+    };
+    for (index, (verb, slot)) in Verb::ALL.into_iter().zip(slots).enumerate() {
+        if slot.y >= area.height {
+            break;
+        }
+        let bounds = Rect::new(area.x + slot.x, area.y + slot.y, slot.width, slot.height);
+        let focused = active == Some(verb);
+        let (icon, label, description) = verb.tile();
+        let title = format!("[{}] {label}", verb.shortcut());
+        if slot.height >= 3 {
+            let heading = if focused {
+                theme::FOCUSED
+            } else {
+                theme::HEADING
+            };
+            let caption = Line::styled(description, theme::MUTED);
+            let padding =
+                Padding::horizontal(u16::from(caption.width() + 4 <= usize::from(bounds.width)));
+            let tile = if slot.height == 3 {
+                let title = Line::styled(format!(" {icon} {title} "), heading);
+                Paragraph::new(caption).block(panel(title, focused).padding(padding))
+            } else {
+                let title = Line::styled(format!("{icon} {title}"), heading);
+                Paragraph::new(vec![title, caption]).block(panel("", focused).padding(padding))
+            };
+            f.render_widget(tile, bounds);
+        } else {
+            let style = if focused {
+                theme::SELECTED
+            } else {
+                theme::HEADING
+            };
+            f.render_widget(Line::styled(title, style), bounds);
+        }
+        app.hit.operations[index] = bounds;
+    }
+}
+
+fn native_command(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    scope: &crate::model::Scope,
+    text: &str,
+) -> (Rect, Rect) {
+    let resolved = crate::system::command(scope, text);
+    let argv = resolved.as_ref().map(shell_words::join);
+    let width = area.width.saturating_sub(2).min(90);
+    let pad = dialog_inset(width);
+    let line = action_ui::command_line(argv.as_deref().unwrap_or(text), argv.is_ok())
+        .block(panel(" Command ", false).padding(Padding::horizontal(pad)));
+    let available = area.height.saturating_sub(2);
+    let content_width = width.saturating_sub(2 + 2 * pad);
+    let height = action_ui::preview_height(&line, content_width, available);
+    let hint = match &argv {
+        Err(error) if !text.trim().is_empty() => {
+            Span::styled(*error, Style::default().fg(theme::ERROR))
+        }
+        _ => Span::styled("ip, bridge, tc, nft, ping, ping6, sysctl", theme::MUTED),
+    };
+    let hint = Paragraph::new(Line::from(hint)).wrap(Wrap { trim: true });
+    let hint_rows = hint.line_count(content_width).clamp(1, 2) as u16;
+    let bare_height = 5 + hint_rows + height;
+    let gap = u16::from(available > bare_height);
+    let block = center(area, width, bare_height + gap);
+    let [modal, strip] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(block);
+    frame.render_widget(Clear, block);
+    frame.render_widget(line, strip);
+
+    let border = panel(" Native command ", true).padding(Padding::horizontal(pad));
+    let body = border.inner(modal);
+    frame.render_widget(border, modal);
+    if body.height < 3 {
+        return (Rect::default(), Rect::default());
+    }
+    let [scope_row, input, help, _, controls] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(gap),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    frame.render_widget(
+        Line::styled(format!("Scope · {}", scope.name), theme::MUTED),
+        scope_row,
+    );
+    let input_line = Line::from(vec![
+        Span::styled(": ", theme::FOCUSED),
+        Span::raw(text),
+        Span::styled("▏", theme::FOCUSED),
+    ]);
+    let scroll = input_line
+        .width()
+        .saturating_sub(usize::from(input.width))
+        .min(u16::MAX as usize) as u16;
+    frame.render_widget(Paragraph::new(input_line).scroll((0, scroll)), input);
+    frame.render_widget(hint, help);
+    let run = if argv.is_ok() {
+        action_ui::button(frame, controls, 0, "[ Run · Enter ]")
+    } else {
+        Rect::default()
+    };
+    let cancel_x = if run.is_empty() { 0 } else { run.width + 2 };
+    let cancel = action_ui::button(frame, controls, cancel_x, "[ Cancel · Esc ]");
+    (run, cancel)
+}
+
+pub(super) fn panel<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
+    Block::default()
+        .title_top(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if focused { theme::FOCUS } else { theme::BORDER }))
+}
+
+pub(super) fn dialog_inset(width: u16) -> u16 {
+    match width {
+        28.. => 2,
+        12.. => 1,
+        _ => 0,
+    }
+}
+
+fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    let short = area.width < 82;
+    let mode = if app.demo { " DEMO " } else { " ROOT " };
+    let mut x = area.x;
+    let scope = &app.scope().name;
+    let available = area.width.saturating_sub(if short { 43 } else { 59 });
+    let name: String = scope
+        .chars()
+        .take(usize::from(available.clamp(6, 24)))
+        .collect();
+    let scope = if scope.chars().count() > name.chars().count() {
+        format!("{name}…")
+    } else {
+        name
+    };
+    let namespace = if short {
+        format!(" NS {scope} ▾ ")
+    } else {
+        format!(" Namespace  {scope}  ({}) ▾ ", app.snapshot.scopes.len())
+    };
+    toolbar_item(f, area, &mut x, mode, theme::MUTED);
+    app.hit.namespace = toolbar_item(f, area, &mut x, &namespace, theme::HEADING);
+    app.hit.shortcuts = toolbar_item(f, area, &mut x, " Keys ▾ ", Style::default());
+    app.hit.tour_button = toolbar_item(f, area, &mut x, " Tour ", Style::default());
+    app.hit.command = toolbar_item(
+        f,
+        area,
+        &mut x,
+        if short { " : Cmd " } else { " Command " },
+        Style::default(),
+    );
+    app.hit.output = toolbar_item(f, area, &mut x, " Output ", Style::default());
+    if area.right().saturating_sub(x) >= 7 {
+        let label = if app.workspace.views.len() == 2 {
+            " + Pane "
+        } else {
+            " − Pane "
+        };
+        app.hit.pane_count = toolbar_item(f, area, &mut x, label, theme::HEADING);
+    }
+    if area.height > 1 {
+        f.render_widget(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(theme::BORDER)),
+            Rect::new(area.x, area.y + 1, area.width, 1),
+        );
+    }
+}
+
+fn toolbar_item(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    x: &mut u16,
+    label: &str,
+    style: Style,
+) -> Rect {
+    let line = Line::styled(label, style);
+    let width = (line.width() as u16).min(area.right().saturating_sub(*x));
+    let item = Rect::new(*x, area.y, width, area.height.min(1));
+    f.render_widget(line, item);
+    *x += width;
+    item
+}
+
+fn dropdown(area: Rect, anchor: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let y = (anchor.bottom() + 1).min(area.bottom());
+    Rect::new(
+        anchor.x.min(area.right().saturating_sub(width)),
+        y,
+        width,
+        height.min(area.bottom() - y),
+    )
+}
+
+fn scope_dropdown(area: Rect, anchor: Rect, width: u16, height: u16) -> Rect {
+    let below = dropdown(area, anchor, width, height);
+    let above = anchor.y.saturating_sub(area.y);
+    if below.height < height && above > below.height {
+        let shown = above.min(height);
+        Rect::new(below.x, anchor.y - shown, below.width, shown)
+    } else {
+        below
+    }
+}
+
+fn pane_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, pane: usize, selected: usize) {
+    let rect = dropdown(
+        area,
+        app.hit.pane_titles[pane],
+        29,
+        View::ALL.len() as u16 + 2,
+    );
+    let border =
+        panel(" Pane view ", true).padding(Padding::horizontal(u16::from(rect.width >= 14)));
+    let rows = border.inner(rect);
+    app.hit.popup_rows = rows;
+    f.render_widget(Clear, rect);
+    f.render_widget(border, rect);
+    for (index, view) in View::ALL
+        .into_iter()
+        .take(usize::from(rows.height))
+        .enumerate()
+    {
+        let style = if index == selected {
+            theme::SELECTED
+        } else {
+            Style::default()
+        };
+        let indicator = if app.workspace.views[pane] == view {
+            "●"
+        } else {
+            " "
+        };
+        let bounds = Rect::new(rows.x, rows.y + index as u16, rows.width, 1);
+        f.render_widget(
+            Paragraph::new(format!("{indicator} {}", view.label())).style(style),
+            bounds,
+        );
+    }
+}
+
+fn namespace_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, topology: bool) {
+    let mut entries = Vec::new();
+    if topology {
+        entries.push((None, "All namespaces".to_string(), 0, false));
+    }
+    for group in crate::namespaces::hierarchy(&app.snapshot.scopes, &app.folders.names) {
+        group.visit(0, &mut |entry, depth| {
+            entries.push((
+                Some(entry.choice()),
+                entry.label.clone(),
+                depth,
+                !entry.children.is_empty(),
+            ));
+        });
+    }
+    let height = (entries.len() + 2).min(24) as u16;
+    let rect = if topology {
+        scope_dropdown(area, app.hit.topology_scope, 46, height)
+    } else {
+        dropdown(area, app.hit.namespace, 46, height)
+    };
+    let border = panel(
+        if topology {
+            " Topology scope "
+        } else {
+            " Network namespaces "
+        },
+        true,
+    )
+    .padding(Padding::horizontal(u16::from(rect.width >= 14)));
+    let rows = border.inner(rect);
+    let choice = app.picker_choice();
+    let selected = entries
+        .iter()
+        .position(|(entry, ..)| *entry == choice)
+        .unwrap_or(0);
+    let first = offset(selected, rect.height);
+    app.hit.popup_rows = rows;
+    f.render_widget(Clear, rect);
+    f.render_widget(border, rect);
+    for (row, (entry, label, depth, has_children)) in entries
+        .into_iter()
+        .skip(first)
+        .take(usize::from(rows.height))
+        .enumerate()
+    {
+        let scope = match &entry {
+            Some(crate::namespaces::Choice::Namespace(index)) => Some(&app.snapshot.scopes[*index]),
+            _ => None,
+        };
+        let flag = match scope {
+            Some(scope) if scope.current => "  process",
+            Some(scope) if !scope.available => "  inaccessible",
+            None if entry.is_some() => "  group",
+            _ => "",
+        };
+        let active = entry == choice;
+        let pointer = if active { "▸ " } else { "  " };
+        let target = Rect::new(rows.x, rows.y + row as u16, rows.width, 1);
+        let prefix = if depth == 0 {
+            String::new()
+        } else {
+            format!("{}└─ ", "  ".repeat(depth - 1))
+        };
+        let folder = if has_children { "▾ " } else { "" };
+        let mut line = Line::from(vec![
+            Span::raw(format!("{pointer}{prefix}{folder}{label}")),
+            Span::styled(
+                flag,
+                if scope.is_some_and(|scope| !scope.available) {
+                    Style::default().fg(theme::WARNING)
+                } else {
+                    theme::MUTED
+                },
+            ),
+        ]);
+        if active {
+            f.render_widget(Block::default().style(theme::SELECTED), target);
+            line = line.style(theme::SELECTED);
+        }
+        app.hit.namespace_choices.push(entry);
+        f.render_widget(line, target);
+    }
+}
+
+fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
+    let sections: &[&[(&str, &str)]] = &[
+        &[
+            ("f", "Focus namespace or group"),
+            ("Backspace", "Return to all namespaces"),
+            ("Arrows, PgUp/Dn", "Pan, navigate, or scroll"),
+            ("Drag, Ctrl-wheel", "Pan or zoom at the pointer"),
+            ("−, +, 0", "Zoom out, zoom in, or fit"),
+            ("[, ], Home", "Select or locate a topology object"),
+        ],
+        &[
+            ("n, t", "Pick a namespace or open the tour"),
+            ("Enter", "Focus a frame, follow a peer, or open a branch"),
+            ("Tab, p, P", "Focus, choose, or add a pane"),
+            ("Alt-←, Alt-→", "Resize panes"),
+            ("1, 2, 3, 4", "Namespace, routes, rules, output"),
+        ],
+        &[
+            ("c a s w d i", "Open an operation"),
+            (":", "Open the native command bar"),
+            ("j, r", "Toggle JSON or refresh now"),
+            ("Esc, q, Ctrl-C", "Close menu or exit"),
+        ],
+    ];
+    let count = sections.iter().map(|section| section.len()).sum::<usize>() + sections.len() - 1;
+    let rect = dropdown(area, app.hit.shortcuts, 69, count as u16 + 4);
+    let padding = Padding::new(
+        dialog_inset(rect.width),
+        dialog_inset(rect.width),
+        u16::from(rect.height >= 9),
+        u16::from(rect.height >= 9),
+    );
+    let border = panel(" Shortcuts ", true).padding(padding);
+    let body = border.inner(rect);
+    let key_width = (body.width / 3).clamp(12, 17) as usize;
+    let mut lines = Vec::with_capacity(count);
+    for (index, section) in sections.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
+        lines.extend(section.iter().map(|(keys, meaning)| {
+            Line::from(vec![
+                Span::styled(format!("{keys:<key_width$}"), theme::FOCUSED),
+                Span::raw("  "),
+                Span::raw(*meaning),
+            ])
+        }));
+    }
+    app.hit.popup_rows = rect;
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    app.hit.shortcuts_max_scroll = content
+        .line_count(body.width)
+        .saturating_sub(usize::from(body.height));
+    f.render_widget(Clear, rect);
+    f.render_widget(border, rect);
+    f.render_widget(
+        content.scroll((scroll.min(app.hit.shortcuts_max_scroll) as u16, 0)),
+        body,
+    );
+}
