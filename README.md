@@ -39,7 +39,7 @@ Namespace registry changes and kernel notifications for links, addresses, routes
 
 Use the bottom operation tiles or their shortcuts. Each tile shows its icon, shortcut, and a short description. **Create** `c`, **Add** `a`, **Set** `s`, **Connect** `w`, **Remove** `d`, and **Inspect** `i` open the resource picker directly. Choose a resource and an action. Edit values inline in **Options**. Click a row or use `Tab` or `↑` / `↓` to focus a field. Click a choice or cycle it with `←` / `→`. Type into text fields and use `Ctrl-U` to clear them. The preview below the modal updates with each edit. Press `Enter` or click **Run** to submit. `Esc` goes back.
 
-Submitting a guided action returns to the workspace. Press `4` or click **Output** in the toolbar to see the last result.
+Submitting a guided action or native command returns to the workspace and briefly shows its completion status. Press `4` or click **Output** in the toolbar to see the last result.
 
 Use **Create** for namespaces, bridges, veth pairs, dummy links, and VLAN interfaces. Use **Set** for link state, aliases, MTU, renaming, bridge spanning tree, route replacement, or IP forwarding. **Connect** attaches interfaces to bridges or moves them across namespaces. **Inspect** includes ping, route lookup, neighbor caches, link counters, and the nftables ruleset.
 

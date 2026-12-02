@@ -816,6 +816,7 @@ fn failed_guided_actions_leave_the_workspace_and_output_available() {
     assert_eq!(fixture.app.scope().name, "blue");
     assert!(matches!(fixture.app.mode, Mode::Normal));
     assert!(fixture.app.status.contains("Command failed"));
+    assert!(!fixture.app.show_output);
     fixture.key(KeyCode::Char('4'));
     assert!(matches!(fixture.app.mode, Mode::Normal));
     assert!(fixture.app.show_output);
@@ -1198,7 +1199,24 @@ fn native_command_completion_keeps_the_workspace_and_clears_busy() {
     fixture.refreshes.try_recv().unwrap();
     fixture.deliver(Done::Snapshot(model::demo()));
     assert!(matches!(fixture.app.mode, Mode::Normal));
-    assert!(fixture.app.show_output);
+    assert!(!fixture.app.show_output);
     assert!(!fixture.app.busy);
     assert_eq!(fixture.app.status, "Command finished");
+    fixture.key(KeyCode::Char('4'));
+    assert!(fixture.app.show_output);
+    assert_eq!(fixture.app.output, "link output");
+}
+
+#[test]
+fn toast_expires_without_clearing_a_newer_status() {
+    let mut fixture = Fixture::new();
+    fixture.app.toast("Done");
+    fixture.app.toast.as_mut().unwrap().1 = Instant::now();
+    fixture.app.poll();
+    assert!(fixture.app.status.is_empty());
+    fixture.app.toast("Done again");
+    fixture.app.status = "New status".into();
+    fixture.app.toast.as_mut().unwrap().1 = Instant::now();
+    fixture.app.poll();
+    assert_eq!(fixture.app.status, "New status");
 }

@@ -159,6 +159,7 @@ struct App {
     select_created: Option<String>,
     output: String,
     status: String,
+    toast: Option<(String, Instant)>,
     busy: bool,
     refreshing: bool,
     refresh_due: Instant,
@@ -224,6 +225,7 @@ impl App {
             select_created: None,
             output: String::new(),
             status: String::new(),
+            toast: None,
             busy: false,
             refreshing: false,
             refresh_due: Instant::now(),
@@ -273,6 +275,11 @@ impl App {
             .unwrap_or("")
     }
 
+    fn toast(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.toast = Some((self.status.clone(), Instant::now() + Duration::from_secs(4)));
+    }
+
     fn refresh(&mut self, manual: bool) {
         if self.demo || self.refreshing {
             return;
@@ -285,26 +292,35 @@ impl App {
 
     fn execute(&mut self, args: Vec<String>) -> bool {
         if self.demo {
-            self.status = "Demo mode · network commands are disabled".into();
+            self.toast("Demo mode · network commands are disabled");
             return false;
         }
         if self.busy {
-            self.status = "Another command is running".into();
+            self.toast("Another command is running");
             return false;
         }
         let command = shell_words::join(&args);
         self.status = format!("Running: {command}");
         self.output = format!("$ {command}\nRunning…");
-        self.show_output = true;
         self.scroll = 0;
         self.busy = self.worker.commands.send(args).is_ok();
         if !self.busy {
-            self.status = "Command worker unavailable".into();
+            self.toast("Command worker unavailable");
         }
         self.busy
     }
 
     fn poll(&mut self) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+        {
+            let (message, _) = self.toast.take().unwrap();
+            if self.status == message {
+                self.status.clear();
+            }
+        }
         self.network_changed |= self.watch.as_mut().is_some_and(NetworkWatch::changed);
         while let Ok(done) = self.worker.results.try_recv() {
             match done {
@@ -312,9 +328,9 @@ impl App {
                     self.update_snapshot(snapshot);
                     if !self.refresh_after_command {
                         if let Some(status) = self.pending_command_status.take() {
-                            self.status = status.into();
                             self.busy = false;
                             self.select_new_namespace();
+                            self.toast(status);
                         }
                         self.select_created = None;
                     }
@@ -1229,16 +1245,16 @@ impl App {
                             self.select_node(Node::NamespaceGroup(name.clone()));
                             self.canvas_focus = CanvasFocus::Group(name.clone());
                         }
-                        self.status = format!(
+                        self.toast(format!(
                             "{} namespace group {name}",
                             if create { "Created" } else { "Removed" }
-                        );
+                        ));
                         self.rebuild_explorer();
                         self.reset_canvas();
                         Mode::Normal
                     }
                     Err(error) => {
-                        self.status = error;
+                        self.toast(error);
                         Mode::Actions(wizard)
                     }
                 };
@@ -1253,7 +1269,7 @@ impl App {
                     return;
                 }
             }
-            Err(error) => self.status = error,
+            Err(error) => self.toast(error),
         }
         self.mode = Mode::Command(text);
     }

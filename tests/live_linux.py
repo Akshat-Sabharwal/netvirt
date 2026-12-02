@@ -117,13 +117,14 @@ def workspace(container):
                                 absent=(" Actions  · ", "Updating inventory after command…", "Running: "))
 
             def native(command, preview, *result):
-                terminal.keys("4", ":")
+                terminal.keys(":")
                 terminal.expect("Native command")
                 terminal.text(command)
                 terminal.expect(f"$ {preview}", "[ Run · Enter ]")
                 terminal.keys("Enter")
-                screen = terminal.expect(*(result or ("Command output", "Command finished")),
-                                         absent=("Native command",))
+                terminal.expect(*(result or ("Command finished",)), absent=("Native command",))
+                terminal.keys("4")
+                screen = terminal.expect("Command output")
                 if not result:
                     # The inspector may wrap a command across rows as its width changes.
                     output = " ".join(row.split("│")[-2].strip()
@@ -150,7 +151,7 @@ def workspace(container):
             submit("ip netns add alpha", "Command failed", "Namespace  alpha  (")
             terminal.keys("4")
             terminal.expect("Command output", "File exists")
-            native("ip netns add beta", "ip netns add beta", "Namespace  beta  (", "Selected namespace beta")
+            native("ip netns add beta", "ip netns add beta", "Namespace  beta  (", "Command finished")
             print("PASS error output and native command navigation")
 
             action(("c", "Create"), 1, 0, "Create veth pair")
