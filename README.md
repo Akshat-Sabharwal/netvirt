@@ -84,3 +84,7 @@ python3 tests/live_linux.py
 - `watch.rs` watches the namespace registry and listens to iproute2 network events.
 - `inspector.rs` and `routing.rs` format component details.
 - `main.rs` handles input and workers. `workspace.rs` manages the pane split, `ui.rs` renders the workspace, and `privilege.rs` invokes sudo.
+
+### Theme
+
+Open **Config** in the toolbar or press `C` to customize the theme. Choose a preset with `1`–`3` or click its name. Select a color role with the arrow keys or by clicking it. Click a swatch, or use left/right to select an RGB channel and `+`/`-` to adjust it. Page Up and Page Down make larger changes. The workspace and color preview update immediately. Press `b` to toggle bold headings and `Esc` to close. Your terminal controls typeface and font size. Root mode saves the palette to `/var/lib/vis-virt-net/theme.json`. Demo mode keeps it for the current session.

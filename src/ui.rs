@@ -12,6 +12,10 @@ use ratatui::{
 #[derive(Default)]
 pub(super) struct HitAreas {
     pub namespace: Rect,
+    pub config: Rect,
+    pub theme_roles: [Rect; theme::ROLE_NAMES.len()],
+    pub theme_swatches: [Rect; theme::SWATCHES.len()],
+    pub theme_presets: [Rect; 3],
     pub shortcuts: Rect,
     pub tour_button: Rect,
     pub tour: tour::HitAreas,
@@ -80,7 +84,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let overlay = Rect::new(area.x, area.y, area.width, status.y.saturating_sub(area.y));
     let s = app.scope();
     match &app.mode {
-        Mode::Normal => {}
+        Mode::Normal | Mode::Theme { .. } => {}
         Mode::PanePicker { pane, item } => pane_picker(f, app, overlay, *pane, *item),
         Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
         Mode::Shortcuts { scroll } => shortcuts(f, app, overlay, *scroll),
@@ -139,6 +143,114 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             app.hit.command_cancel = cancel;
         }
     }
+    app.palette.recolor(f.buffer_mut());
+    if let Mode::Theme { role, channel } = app.mode {
+        theme_editor(f, app, overlay, role, channel);
+    }
+}
+
+fn theme_editor(f: &mut ratatui::Frame, app: &mut App, area: Rect, role: usize, channel: usize) {
+    use ratatui::style::Color;
+    let rect = center(area, 64, 19);
+    f.render_widget(Clear, rect);
+    let block = panel(" Config / Theme ", true)
+        .border_style(Style::default().fg(app.palette.color(0)))
+        .padding(Padding::horizontal(dialog_inset(rect.width)));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let line = |y: u16| {
+        Rect::new(
+            inner.x,
+            inner.y.saturating_add(y),
+            inner.width,
+            u16::from(y < inner.height),
+        )
+    };
+    f.render_widget(
+        Paragraph::new("Presets: 1 Default  2 Amber  3 Forest"),
+        line(0),
+    );
+    for (i, (start, width)) in [(9, 9), (20, 7), (29, 8)].into_iter().enumerate() {
+        if inner.width > start && inner.height > 0 {
+            app.hit.theme_presets[i] =
+                Rect::new(inner.x + start, inner.y, width.min(inner.width - start), 1);
+        }
+    }
+    let columns = if inner.width >= 30 { 2 } else { 1 };
+    let col_width = inner.width / columns;
+    let role_rows = (theme::ROLE_NAMES.len() as u16)
+        .div_ceil(columns)
+        .min(inner.height.saturating_sub(3));
+    let first_row = (role as u16 / columns).saturating_sub(role_rows.saturating_sub(1));
+    for i in 0..theme::ROLE_NAMES.len() {
+        let x = (i as u16 % columns) * col_width;
+        let row = i as u16 / columns;
+        if row < first_row || row >= first_row + role_rows {
+            continue;
+        }
+        let y = 1 + row - first_row;
+        let r = Rect::new(inner.x + x, inner.y + y, col_width, 1);
+        app.hit.theme_roles[i] = r;
+        f.render_widget(
+            Line::from(vec![
+                Span::raw(if i == role { "› " } else { "  " }),
+                Span::styled("  ", Style::default().bg(app.palette.color(i))),
+                Span::raw(format!(" {}", theme::ROLE_NAMES[i])),
+            ]),
+            r,
+        );
+    }
+    let base = 1 + role_rows;
+    let c = app.palette.colors[role];
+    f.render_widget(
+        Paragraph::new(format!(
+            "#{:02X}{:02X}{:02X}  {}{}  {}{}  {}{}  ←/→ +/-",
+            c[0],
+            c[1],
+            c[2],
+            if channel == 0 { ">" } else { " " },
+            c[0],
+            if channel == 1 { ">" } else { " " },
+            c[1],
+            if channel == 2 { ">" } else { " " },
+            c[2]
+        )),
+        line(base),
+    );
+    let per_row = (inner.width / 3).clamp(1, 16);
+    for (i, color) in theme::SWATCHES.iter().enumerate() {
+        let y = base + 1 + i as u16 / per_row;
+        if y >= inner.height {
+            continue;
+        }
+        let r = Rect::new(
+            inner.x + (i as u16 % per_row) * 3,
+            inner.y + y,
+            3.min(inner.width),
+            1,
+        );
+        app.hit.theme_swatches[i] = r;
+        f.render_widget(
+            Paragraph::new("   ")
+                .style(Style::default().bg(Color::Rgb(color[0], color[1], color[2]))),
+            r,
+        );
+    }
+    let footer = base + 2 + (theme::SWATCHES.len() as u16).div_ceil(per_row);
+    f.render_widget(
+        Paragraph::new(format!(
+            "↑/↓ role  b bold: {}  Esc close",
+            if app.palette.bold_headings {
+                "on"
+            } else {
+                "off"
+            }
+        )),
+        line(footer),
+    );
 }
 
 fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
@@ -603,7 +715,7 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let mode = if app.demo { " DEMO " } else { " ROOT " };
     let mut x = area.x;
     let scope = &app.scope().name;
-    let available = area.width.saturating_sub(if short { 43 } else { 59 });
+    let available = area.width.saturating_sub(if short { 65 } else { 82 });
     let name: String = scope
         .chars()
         .take(usize::from(available.clamp(6, 24)))
@@ -620,6 +732,7 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     };
     toolbar_item(f, area, &mut x, mode, theme::MUTED);
     app.hit.namespace = toolbar_item(f, area, &mut x, &namespace, theme::HEADING);
+    app.hit.config = toolbar_item(f, area, &mut x, " Config ", Style::default());
     app.hit.shortcuts = toolbar_item(f, area, &mut x, " Keys ▾ ", Style::default());
     app.hit.tour_button = toolbar_item(f, area, &mut x, " Tour ", Style::default());
     app.hit.command = toolbar_item(
@@ -829,6 +942,7 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             (":", "Open the native command bar"),
             ("j, r", "Toggle JSON or refresh now"),
             ("e", "Export JSON"),
+            ("C", "Config / Theme"),
             ("Esc, q, Ctrl-C", "Close menu or exit"),
         ],
     ];

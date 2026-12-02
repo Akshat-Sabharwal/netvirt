@@ -110,6 +110,7 @@ impl Worker {
 
 enum Mode {
     Normal,
+    Theme { role: usize, channel: usize },
     PanePicker { pane: usize, item: usize },
     NamespacePicker { topology: bool },
     Shortcuts { scroll: usize },
@@ -158,6 +159,7 @@ struct App {
     canvas_drag: Option<CanvasDrag>,
     reveal_diagram: bool,
     mode: Mode,
+    palette: theme::Palette,
     select_created: Option<String>,
     output: String,
     status: String,
@@ -224,6 +226,11 @@ impl App {
             canvas_drag: None,
             reveal_diagram: true,
             mode: Mode::Normal,
+            palette: if demo || cfg!(test) {
+                theme::Palette::default()
+            } else {
+                theme::Palette::load().unwrap_or_default()
+            },
             select_created: None,
             output: String::new(),
             status: String::new(),
@@ -1005,6 +1012,12 @@ impl App {
                 KeyCode::Char('P') if k.kind == KeyEventKind::Press => {
                     self.workspace.toggle_third()
                 }
+                KeyCode::Char('C') => {
+                    self.mode = Mode::Theme {
+                        role: 0,
+                        channel: 0,
+                    }
+                }
                 KeyCode::Char('?') => self.mode = Mode::Shortcuts { scroll: 0 },
                 KeyCode::Char('t') if k.kind == KeyEventKind::Press => {
                     self.mode = Mode::Tour(tour::Tour::default())
@@ -1106,6 +1119,53 @@ impl App {
                 KeyCode::Enter if self.workspace.focused_view() != View::Inspector => self.follow(),
                 _ => {}
             },
+            Mode::Theme {
+                mut role,
+                mut channel,
+            } => {
+                let mut changed = false;
+                match k.code {
+                    KeyCode::Esc | KeyCode::Enter => return false,
+                    KeyCode::Up => role = step(role, -1, theme::ROLE_NAMES.len()),
+                    KeyCode::Down => role = step(role, 1, theme::ROLE_NAMES.len()),
+                    KeyCode::Left => channel = step(channel, -1, 3),
+                    KeyCode::Right => channel = step(channel, 1, 3),
+                    KeyCode::Char('+') | KeyCode::Char('=') => {
+                        self.palette.colors[role][channel] =
+                            self.palette.colors[role][channel].saturating_add(1);
+                        changed = true;
+                    }
+                    KeyCode::Char('-') => {
+                        self.palette.colors[role][channel] =
+                            self.palette.colors[role][channel].saturating_sub(1);
+                        changed = true;
+                    }
+                    KeyCode::PageUp | KeyCode::PageDown => {
+                        let value = &mut self.palette.colors[role][channel];
+                        *value = if k.code == KeyCode::PageUp {
+                            value.saturating_add(16)
+                        } else {
+                            value.saturating_sub(16)
+                        };
+                        changed = true;
+                    }
+                    KeyCode::Char('1'..='3') => {
+                        if let KeyCode::Char(c) = k.code {
+                            self.palette = theme::Palette::preset(c as usize - '1' as usize);
+                            changed = true;
+                        }
+                    }
+                    KeyCode::Char('b') => {
+                        self.palette.bold_headings = !self.palette.bold_headings;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+                if changed {
+                    self.save_theme();
+                }
+                self.mode = Mode::Theme { role, channel };
+            }
             Mode::Export {
                 mut path,
                 mut choice,
@@ -1332,6 +1392,13 @@ impl App {
             }
         }));
     }
+    fn save_theme(&mut self) {
+        if !self.demo && !cfg!(test) {
+            if let Err(error) = self.palette.save() {
+                self.status = format!("Could not save theme: {error}");
+            }
+        }
+    }
     fn mouse(&mut self, m: event::MouseEvent) {
         let down = m.kind == MouseEventKind::Down(MouseButton::Left);
         let wheel = match m.kind {
@@ -1369,7 +1436,12 @@ impl App {
         }
         match mode {
             Mode::Normal => {
-                if down && self.hit.namespace.contains(point) {
+                if down && self.hit.config.contains(point) {
+                    self.mode = Mode::Theme {
+                        role: 0,
+                        channel: 0,
+                    };
+                } else if down && self.hit.namespace.contains(point) {
                     self.open_picker(false);
                 } else if down && self.hit.topology_scope.contains(point) {
                     if let Some(index) = self
@@ -1418,6 +1490,37 @@ impl App {
                 {
                     self.mouse_pane(pane, point, m, down, wheel);
                 }
+            }
+            Mode::Theme { mut role, channel } => {
+                if down {
+                    if let Some(index) = self
+                        .hit
+                        .theme_roles
+                        .iter()
+                        .position(|rect| rect.contains(point))
+                    {
+                        role = index;
+                    }
+                    if let Some(index) = self
+                        .hit
+                        .theme_swatches
+                        .iter()
+                        .position(|rect| rect.contains(point))
+                    {
+                        self.palette.colors[role] = theme::SWATCHES[index];
+                        self.save_theme();
+                    }
+                    if let Some(index) = self
+                        .hit
+                        .theme_presets
+                        .iter()
+                        .position(|rect| rect.contains(point))
+                    {
+                        self.palette = theme::Palette::preset(index);
+                        self.save_theme();
+                    }
+                }
+                self.mode = Mode::Theme { role, channel };
             }
             Mode::PanePicker { pane, item } => {
                 if down && self.hit.popup_rows.contains(point) {

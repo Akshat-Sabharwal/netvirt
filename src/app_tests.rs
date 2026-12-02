@@ -1289,6 +1289,31 @@ fn toast_expires_without_clearing_a_newer_status() {
 }
 
 #[test]
+fn theme_picker_updates_the_visible_color_from_keys_and_swatches() {
+    let mut fixture = Fixture::new();
+    fixture.key(KeyCode::Char('C'));
+    let changed = fixture.app.palette.colors[0][0] + 1;
+    fixture.key(KeyCode::Char('+'));
+    assert_eq!(fixture.app.palette.colors[0][0], changed);
+
+    frame(&mut fixture.app, 60, 23);
+    let swatch = fixture.app.hit.theme_swatches[12];
+    assert!(!swatch.is_empty());
+    click(
+        &mut fixture.app,
+        Position::new(swatch.x, swatch.y),
+        MouseButton::Left,
+    );
+    let [r, g, b] = theme::SWATCHES[12];
+    assert_eq!(fixture.app.palette.colors[0], [r, g, b]);
+    let screen = frame(&mut fixture.app, 60, 23).join("\n");
+    assert!(screen.contains(&format!("#{r:02X}{g:02X}{b:02X}")));
+    fixture.key(KeyCode::Esc);
+    assert!(matches!(fixture.app.mode, Mode::Normal));
+    assert_eq!(fixture.app.palette.colors[0], [r, g, b]);
+}
+
+#[test]
 fn export_choices_respect_scope_selection_and_narrow_keyboard_access() {
     let mut fixture = Fixture::new();
     let app = &mut fixture.app;

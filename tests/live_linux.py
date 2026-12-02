@@ -89,6 +89,22 @@ def workspace(container):
         terminal = Terminal(Path(folder) / "terminal.sock", ["docker", "exec", "-it", container, "/vis-virt-net"])
         try:
             terminal.expect("ROOT", "Namespace  current", "Inventory updated")
+            terminal.keys("C", "2")
+            terminal.expect("Config / Theme", "#FFBE50")
+            terminal.escape()
+            palette = json.loads(host("cat", "/var/lib/vis-virt-net/theme.json"))
+            assert palette["colors"][0] == [255, 190, 80]
+
+            export_path = "/tmp/vis-virt-net-live.json"
+            terminal.keys("e", "C-u")
+            terminal.text(export_path)
+            terminal.expect("Export JSON", "Global inventory")
+            terminal.keys("Enter")
+            terminal.expect("Exported to /tmp/vis-virt-net-live.json", absent=("Export JSON",))
+            document = json.loads(host("cat", export_path))
+            assert document["inventory"]["scopes"][0]["current"]
+            print("PASS live theme preview, persisted preset, and JSON export")
+
             terminal.keys("t")
             terminal.expect("Tour · 1 of 6", "Find your way")
             terminal.keys("Enter")
