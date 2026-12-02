@@ -41,6 +41,8 @@ Use the bottom operation tiles or their shortcuts. Each tile shows its icon, sho
 
 Submitting a guided action or native command returns to the workspace and briefly shows its completion status. Press `4` or click **Output** in the toolbar to see the last result.
 
+With a topology scope selected, namespace choices stay inside that scope. Selecting an interface uses its namespace for guided actions. Click empty canvas space to clear the selection and choose interfaces by name and namespace from across the scope. To assign an IP to a veth endpoint, select the endpoint or its connection and choose **Add → IP address → Add address**. The preview shows the endpoint and namespace that will receive the address.
+
 Use **Create** for namespaces, bridges, veth pairs, dummy links, and VLAN interfaces. Use **Set** for link state, aliases, MTU, renaming, bridge spanning tree, route replacement, or IP forwarding. **Connect** attaches interfaces to bridges or moves them across namespaces. **Inspect** includes ping, route lookup, neighbor caches, link counters, and the nftables ruleset.
 
 `:` opens the native command bar. It parses quoted arguments and passes them directly to `ip`, `bridge`, `tc`, `nft`, `ping`, `ping6`, or `sysctl`. Commands use the selected namespace by default. Explicit `ip -n NAME` overrides that scope, and registry commands such as `ip netns add` operate globally. The command preview shows the resolved namespace before you press `Enter`. Use Ping to measure reachability and Route lookup to see the kernel's routing decision. For a router namespace, the scoped command `sysctl -w net.ipv4.ip_forward=1` enables IPv4 forwarding.

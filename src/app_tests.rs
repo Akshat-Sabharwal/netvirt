@@ -374,6 +374,64 @@ fn topology_scope_picker_includes_descendant_stacks_and_pins_the_parent() {
 }
 
 #[test]
+fn blank_canvas_exposes_child_endpoints_and_the_chosen_namespace_runs_the_action() {
+    let mut fixture = Fixture::new();
+    let mut snapshot = model::demo();
+    for index in [1, 2] {
+        let child = &mut snapshot.scopes[index];
+        child.name = format!("lab.{}", child.name);
+        child.links[0].name = "veth0".into();
+    }
+    snapshot.scopes.push(scope("lab"));
+    snapshot.edges.clear();
+    fixture.deliver(Done::Snapshot(snapshot));
+    fixture
+        .app
+        .open_namespace_choice(Some(namespaces::Choice::Namespace(3)), true);
+    frame(&mut fixture.app, 160, 45);
+    let canvas = fixture.app.hit.canvas;
+    click(
+        &mut fixture.app,
+        Position::new(canvas.x + 1, canvas.y + 1),
+        MouseButton::Left,
+    );
+    assert!(fixture.app.canvas_deselected);
+    assert_eq!(fixture.app.canvas_scope_name(), Some("lab"));
+
+    fixture.key(KeyCode::Char('a'));
+    fixture.key(KeyCode::Enter);
+    fixture.key(KeyCode::Enter);
+    fixture.type_text("192.0.2.33/24");
+    fixture.key(KeyCode::Down);
+    let choices = frame(&mut fixture.app, 160, 45);
+    assert!(choices.join("\n").contains("veth0 · lab.blue"));
+    assert!(!choices.join("\n").contains("veth-host · current"));
+    click(
+        &mut fixture.app,
+        position(&choices, "veth0 · lab.orange"),
+        MouseButton::Left,
+    );
+    let preview = frame(&mut fixture.app, 160, 45).join("\n");
+    assert!(preview.contains("ip -n lab.orange address add 192.0.2.33/24 dev veth0"));
+    fixture.key(KeyCode::Enter);
+    assert_eq!(
+        fixture.commands.try_recv().unwrap(),
+        [
+            "ip",
+            "-n",
+            "lab.orange",
+            "address",
+            "add",
+            "192.0.2.33/24",
+            "dev",
+            "veth0"
+        ]
+    );
+    assert!(matches!(fixture.app.mode, Mode::Normal));
+    assert!(!fixture.app.show_output);
+}
+
+#[test]
 fn hotkeys_expose_focus_at_the_top_and_scroll_in_a_short_terminal() {
     let mut fixture = Fixture::new();
     fixture.key(KeyCode::Char('?'));
