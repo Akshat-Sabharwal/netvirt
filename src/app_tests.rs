@@ -608,6 +608,15 @@ fn canvas_animates_a_counter_delta_on_its_veth_only() {
         matches!(&target.node, Node::Connection(edge) if edge.kind == "veth" && edge.a == "veth-host")
     );
     assert_eq!(screen.join("\n").matches('•').count(), 1);
+    fixture.app.select_node(Node::Link("veth-host".into()));
+    let inspector = inspector::describe(&fixture.app);
+    assert!(inspector.lines.iter().any(|line| {
+        let text = line.to_string();
+        text.contains('•') && text.contains("→ blue / eth-blue: 4 packets")
+    }));
+    let export = export::document(&fixture.app, 2);
+    assert_eq!(export["selected"]["data"]["name"], "veth-host");
+    assert_eq!(export["packet_transfers"][0]["a_to_b_packets"], 4);
 }
 
 #[test]

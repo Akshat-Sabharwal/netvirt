@@ -282,12 +282,16 @@ fn activity(
     app: &App,
     matches: impl Fn(&crate::model::Edge) -> bool,
 ) {
+    if !app.snapshot.edges.iter().any(&matches) {
+        return;
+    }
     section(lines, "Packet activity · counter estimates");
-    let now = std::time::SystemTime::now()
+    let wall_time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let mut found = false;
+    let now = std::time::Instant::now();
+    let mut shown = std::collections::HashSet::new();
     for transfer in app
         .traffic
         .transfers()
@@ -304,29 +308,48 @@ fn activity(
             matches(&t.edge)
                 && current_index(&t.edge.a_scope, &t.edge.a) == Some(t.a_ifindex)
                 && current_index(&t.edge.b_scope, &t.edge.b) == Some(t.b_ifindex)
-                && now.saturating_sub(t.observed_at_unix_ms) <= 5_000
+                && wall_time.saturating_sub(t.observed_at_unix_ms) <= 5_000
         })
-        .take(5)
+        .filter(|t| shown.insert(&t.edge))
+        .take(3)
     {
-        found = true;
-        lines.push(Line::raw(format!(
-            "{} / {} → {} / {}: {} packets",
-            transfer.edge.a_scope,
-            transfer.edge.a,
-            transfer.edge.b_scope,
-            transfer.edge.b,
-            transfer.a_to_b_packets
-        )));
-        lines.push(Line::raw(format!(
-            "{} / {} → {} / {}: {} packets",
-            transfer.edge.b_scope,
-            transfer.edge.b,
-            transfer.edge.a_scope,
-            transfer.edge.a,
-            transfer.b_to_a_packets
-        )));
+        let edge = &transfer.edge;
+        let progress = app.traffic.progress(edge, now);
+        for (index, (from, from_link, to, to_link, count)) in [
+            (
+                &edge.a_scope,
+                &edge.a,
+                &edge.b_scope,
+                &edge.b,
+                transfer.a_to_b_packets,
+            ),
+            (
+                &edge.b_scope,
+                &edge.b,
+                &edge.a_scope,
+                &edge.a,
+                transfer.b_to_a_packets,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut line = Line::raw(format!(
+                "{from} / {from_link} → {to} / {to_link}: {count} packets"
+            ));
+            if let Some(progress) = progress[index] {
+                let cells = 5;
+                let cursor = (progress * cells as f32) as usize;
+                let track: String = (0..cells)
+                    .map(|index| if index == cursor { '•' } else { '─' })
+                    .collect();
+                line.spans
+                    .insert(0, Span::styled(format!("{track}  "), theme::FOCUSED));
+            }
+            lines.push(line);
+        }
     }
-    if !found {
+    if shown.is_empty() {
         lines.push(Line::styled(
             "Idle · no recent observed transfers",
             theme::MUTED,

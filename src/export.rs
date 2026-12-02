@@ -39,6 +39,35 @@ pub(super) fn save(path: &Path, data: &impl Serialize) -> io::Result<()> {
 pub(super) fn document(app: &crate::App, choice: u8) -> serde_json::Value {
     use crate::{explorer::Node, CanvasFocus};
     use serde_json::json;
+    const COUNTER_NOTE: &str = "Inferred from interface counter deltas; not packet capture.";
+    if choice == 2 {
+        let selected = selected_object(app);
+        let packets: Vec<_> = app
+            .traffic
+            .transfers()
+            .filter(|transfer| {
+                !app.canvas_deselected
+                    && match &app.selected {
+                        Node::Connection(edge) => *edge == transfer.edge,
+                        Node::Link(name) => {
+                            let edge = &transfer.edge;
+                            let scope = &app.scope().name;
+                            (edge.a_scope == *scope && edge.a == *name)
+                                || (edge.b_scope == *scope && edge.b == *name)
+                        }
+                        _ => false,
+                    }
+            })
+            .collect();
+        return json!({
+            "format_version": 1,
+            "scope": "selected",
+            "selected": selected,
+            "packet_transfers": packets,
+            "packet_transfer_note": COUNTER_NOTE
+        });
+    }
+
     let scoped = choice != 0;
     let focus = match (&app.canvas_focus, scoped) {
         (_, false) => CanvasFocus::Overview,
@@ -66,35 +95,78 @@ pub(super) fn document(app: &crate::App, choice: u8) -> serde_json::Value {
         .transfers()
         .filter(|transfer| contains(&transfer.edge.a_scope) || contains(&transfer.edge.b_scope))
         .collect();
-    let selected = if app.canvas_deselected {
-        serde_json::Value::Null
-    } else {
-        match &app.selected {
-            Node::Namespace => json!({"type":"namespace", "data": app.scope()}),
-            Node::OtherNamespace(name) => {
-                json!({"type":"namespace", "data": app.snapshot.scopes.iter().find(|s| s.name == *name)})
-            }
-            Node::NamespaceGroup(name) => json!({"type":"namespace_group", "name": name}),
-            Node::Link(name) => {
-                json!({"type":"interface", "scope":app.scope().name, "data":app.scope().links.iter().find(|l| l.name == *name)})
-            }
-            Node::Connection(edge) => json!({"type":"connection", "data":edge}),
-            Node::Route(index) => {
-                json!({"type":"route", "scope":app.scope().name, "data":app.scope().routes.get(*index)})
-            }
-            Node::Rule(index) => {
-                json!({"type":"rule", "scope":app.scope().name, "data":app.scope().rules.get(*index)})
-            }
-            _ => serde_json::Value::Null,
-        }
-    };
-    if choice == 2 {
-        return json!({"format_version":1, "scope":"selected", "selected":selected});
-    }
     if choice == 3 {
-        return json!({"format_version":1, "scope":"scoped traffic", "packet_transfers":transfers, "packet_transfer_note":"Inferred from interface counter deltas; not packet capture."});
+        return json!({
+            "format_version": 1,
+            "scope": "scoped traffic",
+            "packet_transfers": transfers,
+            "packet_transfer_note": COUNTER_NOTE
+        });
     }
-    json!({"format_version":1, "scope":if scoped {"scoped"} else {"global"}, "inventory":{"scopes":scopes,"edges":edges,"warnings":app.snapshot.warnings}, "selected":selected, "packet_transfers":transfers, "packet_transfer_note":"Inferred from interface counter deltas; not packet capture."})
+    let groups: Vec<_> = app
+        .folders
+        .names
+        .iter()
+        .filter(|name| match &focus {
+            CanvasFocus::Overview => true,
+            CanvasFocus::Group(root)
+            | CanvasFocus::Namespace {
+                name: root,
+                process: false,
+            } => *name == root || crate::namespaces::is_child(name, root),
+            CanvasFocus::Namespace { process: true, .. } => false,
+        })
+        .collect();
+    json!({
+        "format_version": 1,
+        "scope": if scoped {"scoped"} else {"global"},
+        "inventory": {
+            "scopes": scopes,
+            "edges": edges,
+            "groups": groups,
+            "warnings": app.snapshot.warnings
+        },
+        "packet_transfers": transfers,
+        "packet_transfer_note": COUNTER_NOTE
+    })
+}
+
+fn selected_object(app: &crate::App) -> serde_json::Value {
+    use crate::explorer::Node;
+    use serde_json::json;
+    if app.canvas_deselected {
+        return serde_json::Value::Null;
+    }
+    let scope = app.scope();
+    match &app.selected {
+        Node::Namespace => json!({"type":"namespace", "data": app.scope()}),
+        Node::OtherNamespace(name) => {
+            json!({"type":"namespace", "data": app.snapshot.scopes.iter().find(|s| s.name == *name)})
+        }
+        Node::NamespaceGroup(name) => json!({"type":"namespace_group", "name": name}),
+        Node::Link(name) => {
+            json!({"type":"interface", "scope":scope.name, "data":scope.links.iter().find(|l| l.name == *name)})
+        }
+        Node::Links => json!({"type":"interfaces", "scope":scope.name, "data":scope.links}),
+        Node::Addresses => {
+            let addresses: Vec<_> = scope
+                .links
+                .iter()
+                .map(|link| json!({"interface": link.name, "addresses": link.addresses}))
+                .collect();
+            json!({"type":"addresses", "scope":scope.name, "data":addresses})
+        }
+        Node::Connection(edge) => json!({"type":"connection", "data":edge}),
+        Node::Routes => json!({"type":"routes", "scope":scope.name, "data":scope.routes}),
+        Node::Route(index) => {
+            json!({"type":"route", "scope":scope.name, "data":scope.routes.get(*index)})
+        }
+        Node::Rules => json!({"type":"rules", "scope":scope.name, "data":scope.rules}),
+        Node::Rule(index) => {
+            json!({"type":"rule", "scope":scope.name, "data":scope.rules.get(*index)})
+        }
+        _ => serde_json::Value::Null,
+    }
 }
 
 #[cfg(test)]
