@@ -267,7 +267,8 @@ fn dotted_handles_are_nested_and_virtual_groups_keep_the_current_kernel_scope() 
     let folder = position(&canvas, "╭ fabric ");
     let child = position(&canvas, "╭ wan ");
     assert!(parent.y < folder.y && folder.y < child.y);
-    assert!(parent.x < folder.x && folder.x < child.x);
+    // The helper returns label centers; compare the frame edges instead.
+    assert!(parent.x - 3 < folder.x - 4 && folder.x - 4 < child.x - 3);
     click(&mut fixture.app, folder, MouseButton::Left);
     assert_eq!(
         fixture.app.selected,

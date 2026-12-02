@@ -293,10 +293,12 @@ impl Layout<'_> {
                 ));
             }
         }
-        let padding = 1 + spacing.padding;
-        let gap = spacing.card_gap;
+        let card_gap = spacing.card_gap;
         let mut bottom = y + own_height;
-        for child in &group.children {
+        for (index, child) in group.children.iter().enumerate() {
+            // Keep the first child close to the parent contents, while retaining
+            // the normal gap between sibling cards.
+            let gap = if index == 0 { 0 } else { card_gap };
             let start = bottom.saturating_add(gap);
             let end = self.group(child, column, start, depth + 1, w - 2 * self.indent);
             if end == start {
@@ -305,7 +307,7 @@ impl Layout<'_> {
             bottom = end;
         }
         if bottom > y + own_height {
-            bottom = bottom.saturating_add(padding);
+            bottom = bottom.saturating_add(1);
         }
         self.diagram.cards[index].bounds.height = bottom - y;
         bottom
@@ -509,7 +511,7 @@ impl Diagram {
             ScopeView::All => tree,
         };
         let spacing = zoom.spacing();
-        let indent = if zoom.percent() < 50 { 1 } else { 2 };
+        let indent = 1;
         let mut visible = HashSet::new();
         if detail == Detail::Outline {
             for group in &roots {
