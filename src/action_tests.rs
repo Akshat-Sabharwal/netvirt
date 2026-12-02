@@ -393,3 +393,56 @@ fn text_payload_is_preserved_as_one_argument_and_nul_is_rejected() {
         "NUL is not allowed"
     );
 }
+
+#[test]
+fn scoped_link_choices_bind_commands_to_the_endpoint_namespace() {
+    let mut a = model::Scope {
+        name: "lab.a".into(),
+        ..Default::default()
+    };
+    let mut b = model::Scope {
+        name: "lab.b".into(),
+        ..Default::default()
+    };
+    a.links.push(model::Link {
+        name: "veth0".into(),
+        kind: "veth".into(),
+        ..Default::default()
+    });
+    b.links.push(model::Link {
+        name: "veth0".into(),
+        kind: "veth".into(),
+        ..Default::default()
+    });
+    b.links.push(model::Link {
+        name: "br0".into(),
+        kind: "bridge".into(),
+        ..Default::default()
+    });
+    let scopes = vec![a, b];
+    let mut form = Form::new(AddAddress, &scopes[0], "");
+    form.all_links = true;
+    form.field = 1;
+    assert_eq!(form.choices(&scopes[0], &scopes).len(), 3);
+    form.values = vec!["10.0.0.1/24".into(), "lab.b::veth0".into()];
+    let args = form.build(&scopes[0], &scopes).unwrap();
+    assert_eq!(
+        args,
+        [
+            "ip",
+            "-n",
+            "lab.b",
+            "address",
+            "add",
+            "10.0.0.1/24",
+            "dev",
+            "veth0"
+        ]
+    );
+    assert_eq!(form.preview(&scopes[0], &scopes).0, shell_words::join(args));
+    assert!(form.build(&scopes[0], &scopes[..1]).is_err());
+    let mut attach = Form::new(AttachBridge, &scopes[0], "");
+    attach.all_links = true;
+    attach.values = vec!["lab.a::veth0".into(), "lab.b::br0".into()];
+    assert!(attach.build(&scopes[0], &scopes).is_err());
+}

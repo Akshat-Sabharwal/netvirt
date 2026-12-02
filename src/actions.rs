@@ -450,6 +450,8 @@ pub struct Form {
     pub fields: &'static [Field],
     pub values: Vec<String>,
     pub field: usize,
+    pub all_links: bool,
+    pub validate_links: bool,
 }
 
 impl Form {
@@ -658,10 +660,17 @@ impl Form {
             fields,
             values: values.iter().map(|value| value.to_string()).collect(),
             field: 0,
+            all_links: false,
+            validate_links: false,
         }
     }
 
+    #[cfg(test)]
     pub fn choices(&self, scope: &Scope, scopes: &[Scope]) -> Vec<(String, String)> {
+        self.choices_in(scope, &scopes.iter().collect::<Vec<_>>())
+    }
+
+    pub fn choices_in(&self, scope: &Scope, scopes: &[&Scope]) -> Vec<(String, String)> {
         let Some(field) = self.fields.get(self.field) else {
             return Vec::new();
         };
@@ -683,12 +692,32 @@ impl Form {
                     (scope.name.clone(), label)
                 })
                 .collect(),
-            Interface | Bridge => scope
-                .links
-                .iter()
-                .filter(|link| matches!(field.input, Interface) || link.kind == "bridge")
-                .map(|link| (link.name.clone(), link.name.clone()))
-                .collect(),
+            Interface | Bridge => {
+                let candidates: Vec<&Scope> = if self.all_links {
+                    scopes.to_vec()
+                } else {
+                    vec![scope]
+                };
+                candidates
+                    .into_iter()
+                    .flat_map(|namespace| {
+                        namespace
+                            .links
+                            .iter()
+                            .filter(move |link| {
+                                matches!(field.input, Interface) || link.kind == "bridge"
+                            })
+                            .map(move |link| {
+                                if self.all_links {
+                                    let value = format!("{}::{}", namespace.name, link.name);
+                                    (value, format!("{} · {}", link.name, namespace.name))
+                                } else {
+                                    (link.name.clone(), link.name.clone())
+                                }
+                            })
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -700,8 +729,13 @@ impl Form {
             .then(|| &mut self.values[self.field])
     }
 
+    #[cfg(test)]
     pub fn build(&self, scope: &Scope, scopes: &[Scope]) -> Result<Vec<String>, String> {
-        self.arguments(scope, scopes, false)
+        self.build_in(scope, &scopes.iter().collect::<Vec<_>>())
+    }
+
+    pub fn build_in(&self, scope: &Scope, scopes: &[&Scope]) -> Result<Vec<String>, String> {
+        self.scoped_arguments(scope, scopes, false)
     }
 
     pub fn group_edit(&self) -> Option<Result<(&str, bool), String>> {
@@ -718,12 +752,17 @@ impl Form {
         })
     }
 
+    #[cfg(test)]
     pub fn preview(&self, scope: &Scope, scopes: &[Scope]) -> (String, Option<String>) {
-        match self.build(scope, scopes) {
+        self.preview_in(scope, &scopes.iter().collect::<Vec<_>>())
+    }
+
+    pub fn preview_in(&self, scope: &Scope, scopes: &[&Scope]) -> (String, Option<String>) {
+        match self.build_in(scope, scopes) {
             Ok(args) => (shell_words::join(&args), None),
             Err(error) => {
                 let draft = self
-                    .arguments(scope, scopes, true)
+                    .scoped_arguments(scope, scopes, true)
                     .map(|args| shell_words::join(&args))
                     .unwrap_or_default();
                 (draft, Some(error))
@@ -731,10 +770,80 @@ impl Form {
         }
     }
 
+    fn scoped_arguments(
+        &self,
+        scope: &Scope,
+        scopes: &[&Scope],
+        draft: bool,
+    ) -> Result<Vec<String>, String> {
+        if self.action == DeleteNamespace
+            && !draft
+            && !scopes
+                .iter()
+                .any(|s| !s.current && s.name == self.values[0])
+        {
+            return Err("Choose an existing namespace in scope".into());
+        }
+        if matches!(self.action, CreateNamespace | CreateGroup | DeleteGroup) {
+            return self.arguments(scope, scopes, draft);
+        }
+        if scopes.is_empty() && !draft {
+            return Err("No namespaces in scope".into());
+        }
+        if !self.all_links {
+            if self.validate_links && !draft {
+                for (field, value) in self.fields.iter().zip(&self.values) {
+                    if matches!(field.input, Interface | Bridge)
+                        && !value.is_empty()
+                        && !scope.links.iter().any(|link| {
+                            link.name == *value
+                                && (matches!(field.input, Interface) || link.kind == "bridge")
+                        })
+                    {
+                        return Err(format!("Choose an in-scope {}", field.label.to_lowercase()));
+                    }
+                }
+            }
+            return self.arguments(scope, scopes, draft);
+        }
+        let mut form = self.clone();
+        form.all_links = false;
+        let mut selected_scope: Option<&Scope> = None;
+        for (index, field) in self.fields.iter().enumerate() {
+            if !matches!(field.input, Interface | Bridge) || self.values[index].is_empty() {
+                continue;
+            }
+            let value = &self.values[index];
+            let found = scopes.iter().find_map(|s| {
+                s.links
+                    .iter()
+                    .find(|l| {
+                        format!("{}::{}", s.name, l.name) == *value
+                            && (matches!(field.input, Interface) || l.kind == "bridge")
+                    })
+                    .map(|l| (s, l))
+            });
+            if let Some((namespace, link)) = found {
+                if selected_scope.is_some_and(|prior| prior.name != namespace.name) {
+                    return Err("Choose interfaces in the same namespace".into());
+                }
+                selected_scope = Some(*namespace);
+                form.values[index] = link.name.clone();
+            } else if !draft {
+                return Err(format!("Choose an in-scope {}", field.label.to_lowercase()));
+            }
+        }
+        let namespace = selected_scope.unwrap_or(scope);
+        if !scopes.iter().any(|s| s.name == namespace.name) && !draft {
+            return Err("Choose an in-scope namespace".into());
+        }
+        form.arguments(namespace, scopes, draft)
+    }
+
     fn arguments(
         &self,
         scope: &Scope,
-        scopes: &[Scope],
+        scopes: &[&Scope],
         draft: bool,
     ) -> Result<Vec<String>, String> {
         let v = &self.values;

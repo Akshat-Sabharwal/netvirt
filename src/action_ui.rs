@@ -24,6 +24,8 @@ pub(super) struct Wizard {
     stage: Stage,
     cursor: usize,
     namespace_prefix: Option<String>,
+    scope_filter: Option<crate::CanvasFocus>,
+    all_links: bool,
 }
 
 pub(super) enum Next {
@@ -50,12 +52,31 @@ impl Wizard {
             stage: Stage::Resources(verb),
             cursor: 0,
             namespace_prefix: None,
+            scope_filter: None,
+            all_links: false,
         }
     }
 
     pub(super) fn in_group(mut self, name: Option<&str>) -> Self {
         self.namespace_prefix = name.map(|name| format!("{name}."));
         self
+    }
+
+    pub(super) fn scoped(mut self, filter: crate::CanvasFocus, all_links: bool) -> Self {
+        self.scope_filter = Some(filter);
+        self.all_links = all_links;
+        self
+    }
+
+    fn scopes<'a>(&self, scopes: &'a [Scope]) -> Vec<&'a Scope> {
+        scopes
+            .iter()
+            .filter(|scope| {
+                self.scope_filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.contains(scope))
+            })
+            .collect()
     }
 
     pub(super) fn verb(&self) -> Verb {
@@ -71,10 +92,13 @@ impl Wizard {
 
     fn needs_group_leaf(&self, form: &Form) -> bool {
         matches!(form.action, Action::CreateNamespace | Action::CreateGroup)
-            && self.namespace_prefix.as_deref() == Some(form.values[0].trim())
+            && self.namespace_prefix.as_deref().is_some_and(|prefix| {
+                !form.values[0].trim().starts_with(prefix)
+                    || form.values[0].trim().len() == prefix.len()
+            })
     }
 
-    fn activate(&mut self, scope: &Scope, scopes: &[Scope], link: &str) -> Next {
+    fn activate(&mut self, scope: &Scope, scopes: &[&Scope], link: &str) -> Next {
         match self.stage {
             Stage::Resources(verb) => {
                 self.stage = Stage::Operations(verb, resources(verb)[self.cursor]);
@@ -83,6 +107,17 @@ impl Wizard {
             Stage::Operations(verb, resource) => {
                 let mut form =
                     Form::new(operations(verb, resource)[self.cursor].action, scope, link);
+                form.all_links = self.all_links;
+                form.validate_links = self.scope_filter.is_some();
+                if self.all_links {
+                    for (field, value) in form.fields.iter().zip(form.values.iter_mut()) {
+                        if matches!(field.input, Input::Interface | Input::Bridge)
+                            && !value.is_empty()
+                        {
+                            *value = format!("{}::{}", scope.name, value);
+                        }
+                    }
+                }
                 if matches!(form.action, Action::CreateNamespace | Action::CreateGroup) {
                     if let Some(prefix) = &self.namespace_prefix {
                         form.values[0].clone_from(prefix);
@@ -103,7 +138,7 @@ impl Wizard {
                         Err(_) => Next::Stay,
                     };
                 }
-                if let Ok(args) = form.build(scope, scopes) {
+                if let Ok(args) = form.build_in(scope, scopes) {
                     return Next::Run(args);
                 }
             }
@@ -141,6 +176,19 @@ impl Wizard {
         scopes: &[Scope],
         link: &str,
     ) -> Next {
+        let filtered = self.scopes(scopes);
+        let scopes = filtered.as_slice();
+        let link = if scopes.iter().any(|s| s.name == scope.name) {
+            link
+        } else {
+            ""
+        };
+        let scope = scopes
+            .iter()
+            .find(|s| s.name == scope.name)
+            .or_else(|| scopes.first())
+            .copied()
+            .unwrap_or(scope);
         if key.code == KeyCode::Esc {
             return self.back();
         }
@@ -201,6 +249,19 @@ impl Wizard {
         scopes: &[Scope],
         link: &str,
     ) -> Next {
+        let filtered = self.scopes(scopes);
+        let scopes = filtered.as_slice();
+        let link = if scopes.iter().any(|s| s.name == scope.name) {
+            link
+        } else {
+            ""
+        };
+        let scope = scopes
+            .iter()
+            .find(|s| s.name == scope.name)
+            .or_else(|| scopes.first())
+            .copied()
+            .unwrap_or(scope);
         let (position, down, wheel) = input;
         if !down {
             if wheel != 0 {
@@ -257,8 +318,8 @@ impl Wizard {
     }
 }
 
-fn cycle(form: &mut Form, scope: &Scope, scopes: &[Scope], direction: i32) {
-    let choices = form.choices(scope, scopes);
+fn cycle(form: &mut Form, scope: &Scope, scopes: &[&Scope], direction: i32) {
+    let choices = form.choices_in(scope, scopes);
     if choices.is_empty() {
         return;
     }
@@ -296,6 +357,14 @@ pub(super) fn render(
     scopes: &[Scope],
     has_output: bool,
 ) -> HitAreas {
+    let filtered = wizard.scopes(scopes);
+    let scopes = filtered.as_slice();
+    let scope = scopes
+        .iter()
+        .find(|s| s.name == scope.name)
+        .or_else(|| scopes.first())
+        .copied()
+        .unwrap_or(scope);
     let mut hits = HitAreas::default();
     let preview = match &wizard.stage {
         Stage::Options(form) => Some(if let Some(edit) = form.group_edit() {
@@ -311,9 +380,9 @@ pub(super) fn render(
                 true,
             )
         } else {
-            let (command, mut error) = form.preview(scope, scopes);
+            let (command, mut error) = form.preview_in(scope, scopes);
             if wizard.needs_group_leaf(form) {
-                error = Some("Enter a name after the group prefix".into());
+                error = Some("Enter a name inside the scoped group".into());
             }
             (command, error, false)
         }),
@@ -347,7 +416,7 @@ pub(super) fn render(
     let context_height = context.line_count(content_width).clamp(1, 2) as u16;
     let hint = if let Some((_, Some(error), _)) = &preview {
         Some(Line::styled(error, Style::default().fg(theme::ERROR)))
-    } else if matches!(&wizard.stage, Stage::Options(form) if form.fields.len() > 1 || !form.choices(scope, scopes).is_empty())
+    } else if matches!(&wizard.stage, Stage::Options(form) if form.fields.len() > 1 || !form.choices_in(scope, scopes).is_empty())
     {
         Some(Line::styled(
             "Tab moves · ← / → changes a choice",
@@ -369,7 +438,7 @@ pub(super) fn render(
             (2 * count + count.saturating_sub(1), 0)
         }
         Stage::Options(form) => {
-            let choices = choice_bounds(&form.choices(scope, scopes), content_width);
+            let choices = choice_bounds(&form.choices_in(scope, scopes), content_width);
             let fields = form.fields.len() as u16;
             let choices_height = choices.last().map_or(0, |choice| choice.bottom().min(3));
             let help_height = u16::from(fields > 0);
@@ -581,14 +650,14 @@ fn options(
     area: Rect,
     form: &Form,
     scope: &Scope,
-    scopes: &[Scope],
+    scopes: &[&Scope],
     spaced: bool,
     hits: &mut HitAreas,
 ) {
     let Some(active) = form.fields.get(form.field) else {
         return;
     };
-    let choices = form.choices(scope, scopes);
+    let choices = form.choices_in(scope, scopes);
     let bounds = choice_bounds(&choices, area.width);
     let has_help = area.height > if choices.is_empty() { 1 } else { 2 };
     let help_gap = u16::from(spaced && has_help);

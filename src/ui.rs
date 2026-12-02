@@ -211,7 +211,11 @@ fn draw_diagram(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         area.height - u16::from(has_legend),
     );
     app.hit.canvas = canvas;
-    let selected = app.diagram_target();
+    let selected = if app.canvas_deselected {
+        crate::diagram::Target::new(usize::MAX, crate::explorer::Node::Namespace)
+    } else {
+        app.diagram_target()
+    };
     let reveal = app.diagram_reveal_target(&selected);
     let camera = app
         .camera
@@ -312,7 +316,7 @@ fn draw_explorer(f: &mut ratatui::Frame, app: &mut App, rows: Rect) {
     {
         let rect = Rect::new(rows.x, rows.y + offset as u16, rows.width, 1);
         let mut line = row.line.clone();
-        if row.node == app.selected {
+        if !app.canvas_deselected && row.node == app.selected {
             f.render_widget(Block::default().style(theme::SELECTED), rect);
             line = line.style(theme::SELECTED);
         }
@@ -331,6 +335,11 @@ fn draw_inspector(f: &mut ratatui::Frame, app: &mut App, viewport: Rect) {
                 .collect()
         };
         (lines, Vec::new())
+    } else if app.canvas_deselected {
+        (
+            vec![Line::styled("Select a component to inspect", theme::MUTED)],
+            Vec::new(),
+        )
     } else {
         let details = crate::inspector::describe(app);
         (details.lines, details.route_rows)

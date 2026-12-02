@@ -20,12 +20,12 @@ fn every_catalog_entry_has_a_unique_reachable_wizard_path() {
                 let mut wizard = Wizard::new(verb);
                 wizard.cursor = resource_index;
                 assert!(matches!(
-                    wizard.activate(scope, &snapshot.scopes, "lo"),
+                    wizard.activate(scope, &snapshot.scopes.iter().collect::<Vec<_>>(), "lo"),
                     Next::Stay
                 ));
                 wizard.cursor = operation_index;
                 assert!(matches!(
-                    wizard.activate(scope, &snapshot.scopes, "lo"),
+                    wizard.activate(scope, &snapshot.scopes.iter().collect::<Vec<_>>(), "lo"),
                     Next::Stay
                 ));
                 let Stage::Options(form) = wizard.stage else {

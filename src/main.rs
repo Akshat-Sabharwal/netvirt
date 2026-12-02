@@ -116,10 +116,28 @@ enum Mode {
     Actions(Wizard),
     Command(String),
 }
+impl CanvasFocus {
+    fn contains(&self, scope: &Scope) -> bool {
+        match self {
+            Self::Overview => true,
+            Self::Group(name) => !scope.current && namespaces::is_child(&scope.name, name),
+            Self::Namespace { name, process } => {
+                if *process {
+                    scope.current && scope.name == *name
+                } else {
+                    !scope.current
+                        && (scope.name == *name || namespaces::is_child(&scope.name, name))
+                }
+            }
+        }
+    }
+}
+
 struct App {
     snapshot: Snapshot,
     ns: usize,
     selected: Node,
+    canvas_deselected: bool,
     explorer: Vec<Row>,
     explorer_scroll: usize,
     collapsed: HashSet<Node>,
@@ -154,7 +172,7 @@ struct App {
     hit: ui::HitAreas,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum CanvasFocus {
     #[default]
     Overview,
@@ -184,6 +202,7 @@ impl App {
             snapshot,
             ns: 0,
             selected: Node::Namespace,
+            canvas_deselected: false,
             explorer: Vec::new(),
             explorer_scroll: 0,
             collapsed: default_collapsed(),
@@ -237,8 +256,13 @@ impl App {
         &self.snapshot.scopes[self.ns.min(self.snapshot.scopes.len() - 1)]
     }
     fn link_name(&self) -> &str {
+        if self.canvas_deselected {
+            return "";
+        }
         let name = match &self.selected {
             Node::Link(name) => name,
+            Node::Connection(edge) if edge.a_scope == self.scope().name => &edge.a,
+            Node::Connection(edge) if edge.b_scope == self.scope().name => &edge.b,
             _ => return "",
         };
         self.scope()
@@ -471,6 +495,7 @@ impl App {
             node => self.explorer.iter().any(|row| row.node == *node),
         };
         if !present {
+            self.canvas_deselected = true;
             self.selected = Node::Namespace;
             self.scroll = 0;
         }
@@ -484,6 +509,7 @@ impl App {
     }
 
     fn select_node(&mut self, node: Node) {
+        self.canvas_deselected = false;
         self.selected = node;
         self.show_output = false;
         self.scroll = 0;
@@ -847,7 +873,11 @@ impl App {
         } else {
             None
         };
-        Wizard::new(verb).in_group(group)
+        let outside = !self.canvas_focus.contains(self.scope());
+        Wizard::new(verb).in_group(group).scoped(
+            self.canvas_focus.clone(),
+            self.canvas_deselected || outside || matches!(self.selected, Node::Connection(_)),
+        )
     }
 
     fn pan_canvas(&mut self, dx: i32, dy: i32) {
@@ -1438,6 +1468,9 @@ impl App {
                 .cloned()
             {
                 self.select_diagram(target, false);
+            } else {
+                self.canvas_deselected = true;
+                self.reveal_diagram = false;
             }
         }
         true
