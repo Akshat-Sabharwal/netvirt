@@ -7,6 +7,7 @@ mod inspector;
 mod model;
 mod namespaces;
 mod packet;
+mod packet_journal;
 mod packet_ui;
 mod privilege;
 mod routing;
@@ -113,6 +114,7 @@ impl Worker {
 enum Mode {
     Normal,
     Packets,
+    PacketJournal,
     Theme { role: usize, channel: usize },
     PanePicker { pane: usize, item: usize },
     NamespacePicker { topology: bool },
@@ -160,6 +162,8 @@ struct App {
     traffic: traffic::Traffic,
     packets: packet::History,
     packet_browser: packet_ui::Browser,
+    packet_journal: packet_journal::Journal,
+    journal_browser: packet_ui::Browser,
     camera: Option<diagram::Camera>,
     canvas_drag: Option<CanvasDrag>,
     reveal_diagram: bool,
@@ -229,6 +233,8 @@ impl App {
             traffic: traffic::Traffic::default(),
             packets: packet::History::default(),
             packet_browser: packet_ui::Browser::default(),
+            packet_journal: packet_journal::Journal::default(),
+            journal_browser: packet_ui::Browser::journal(),
             camera: None,
             canvas_drag: None,
             reveal_diagram: true,
@@ -385,6 +391,10 @@ impl App {
                     }
                 }
             }
+        }
+        if self.packet_journal.enabled() {
+            self.packet_journal
+                .poll(&self.snapshot, &self.journal_scope());
         }
         if !self.refreshing && (self.network_changed || Instant::now() >= self.refresh_due) {
             self.network_changed = false;
@@ -1015,6 +1025,7 @@ impl App {
         match mode {
             Mode::Normal => match k.code {
                 KeyCode::F(6) => self.mode = Mode::Packets,
+                KeyCode::F(7) => self.open_packet_journal(),
                 KeyCode::Char('q') => return true,
                 KeyCode::Char('r') => self.refresh(true),
                 KeyCode::Char('n') => self.open_picker(false),
@@ -1130,13 +1141,31 @@ impl App {
                 _ => {}
             },
             Mode::Packets => {
-                match self.packet_browser.key(k, &self.packets) {
+                match self.packet_browser.key(k, &self.packets, None) {
                     packet_ui::Request::Close => return false,
                     packet_ui::Request::Toggle => self.toggle_packet_capture(),
                     packet_ui::Request::Saved(path) => self.toast(format!("Exported to {path}")),
-                    packet_ui::Request::Stay => {}
+                    packet_ui::Request::Stay | packet_ui::Request::RefreshJournal => {}
                 }
                 self.mode = Mode::Packets;
+            }
+            Mode::PacketJournal => {
+                let journal = &self.packet_journal;
+                match self.journal_browser.key(k, &journal.recent, Some(journal)) {
+                    packet_ui::Request::Close => return false,
+                    packet_ui::Request::Toggle if self.demo => {
+                        self.journal_browser.message =
+                            "Packet recording is unavailable in demo mode".into();
+                    }
+                    packet_ui::Request::Toggle if self.packet_journal.enabled() => {
+                        self.packet_journal.pause(&self.snapshot);
+                    }
+                    packet_ui::Request::Toggle => self.packet_journal.enable(),
+                    packet_ui::Request::Saved(path) => self.toast(format!("Exported to {path}")),
+                    packet_ui::Request::RefreshJournal => self.open_packet_journal(),
+                    packet_ui::Request::Stay => {}
+                }
+                self.mode = Mode::PacketJournal;
             }
             Mode::Theme {
                 mut role,
@@ -1392,6 +1421,25 @@ impl App {
         self.mode = Mode::Command(text);
     }
 
+    fn journal_scope(&self) -> CanvasFocus {
+        match &self.canvas_focus {
+            CanvasFocus::Overview => CanvasFocus::Namespace {
+                name: self.scope().name.clone(),
+                process: self.scope().current,
+            },
+            scope => scope.clone(),
+        }
+    }
+
+    fn open_packet_journal(&mut self) {
+        if !self.demo {
+            let scope = self.journal_scope();
+            let filter = self.journal_browser.journal_filter();
+            self.packet_journal.open_view(scope, filter);
+        }
+        self.mode = Mode::PacketJournal;
+    }
+
     fn selected_packet_source(&self) -> Option<packet::Source> {
         if self.canvas_deselected {
             return None;
@@ -1457,6 +1505,12 @@ impl App {
                 };
                 input
             }
+            Mode::PacketJournal => {
+                let Some(input) = self.journal_browser.input() else {
+                    return;
+                };
+                input
+            }
             Mode::Actions(wizard) => {
                 let Some(input) = wizard.text_input() else {
                     return;
@@ -1517,7 +1571,9 @@ impl App {
         }
         match mode {
             Mode::Normal => {
-                if down && self.hit.packets.contains(point) {
+                if down && self.hit.journal.contains(point) {
+                    self.open_packet_journal();
+                } else if down && self.hit.packets.contains(point) {
                     self.mode = Mode::Packets;
                 } else if down && self.hit.config.contains(point) {
                     self.mode = Mode::Theme {
@@ -1584,9 +1640,25 @@ impl App {
                     self.packet_browser.key(
                         event::KeyEvent::new(code, KeyModifiers::NONE),
                         &self.packets,
+                        None,
                     );
                 }
                 self.mode = Mode::Packets;
+            }
+            Mode::PacketJournal => {
+                if wheel != 0 {
+                    let code = if wheel < 0 {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    self.journal_browser.key(
+                        event::KeyEvent::new(code, KeyModifiers::NONE),
+                        &self.packet_journal.recent,
+                        Some(&self.packet_journal),
+                    );
+                }
+                self.mode = Mode::PacketJournal;
             }
             Mode::Theme { mut role, channel } => {
                 if down {
@@ -1853,17 +1925,19 @@ fn main() -> io::Result<()> {
     let mut demo = false;
     let mut snapshot = false;
     let mut sudo = false;
+    let mut no_journal = false;
     let mut initial_scope = None;
     let mut arguments = env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--help" | "-h" => {
-                println!("vis-virt-net [--sudo] [--namespace NAME] [--demo] [--snapshot]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n\nRoot privileges are required.");
+                println!("vis-virt-net [--sudo] [--namespace NAME] [--demo] [--snapshot] [--no-journal]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n  --no-journal      start with automatic packet logging paused\n\nRoot privileges are required.");
                 return Ok(());
             }
             "--demo" => demo = true,
             "--snapshot" => snapshot = true,
             "--sudo" => sudo = true,
+            "--no-journal" => no_journal = true,
             "--namespace" => {
                 initial_scope = Some(arguments.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--namespace requires a name")
@@ -1890,6 +1964,9 @@ fn main() -> io::Result<()> {
         }
         if snapshot {
             command.arg("--snapshot");
+        }
+        if no_journal {
+            command.arg("--no-journal");
         }
         if let Some(name) = &initial_scope {
             command.args(["--namespace", name]);
@@ -1920,6 +1997,9 @@ fn main() -> io::Result<()> {
     let mut app = App::new(initial, demo, initial_scope, Worker::start());
     if !demo {
         app.watch = Some(NetworkWatch::new());
+        if !no_journal {
+            app.packet_journal.enable();
+        }
     }
     app.refresh(true);
     if !demo {
@@ -1932,6 +2012,7 @@ fn main() -> io::Result<()> {
     }
     let result = terminal_loop(&mut app);
     app.packets.stop();
+    app.packet_journal.pause(&app.snapshot);
     app.worker.finish();
     result
 }

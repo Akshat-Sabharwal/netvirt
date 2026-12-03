@@ -217,7 +217,29 @@ def workspace(container):
             terminal.expect("Topology ▾", "─ veth", "┄ bridge", "Inspector ▾")
             terminal.click("[● b0")
             terminal.expect("Addresses", "192.0.2.2/24", "fd00::2/64")
-            if host("sh", "-c", "command -v tcpdump || true").strip():
+            tcpdump_available = bool(host("sh", "-c", "command -v tcpdump || true").strip())
+            if tcpdump_available:
+                terminal.keys("F7")
+                terminal.expect("Scope packet journal", "Journal on · 1 namespace listeners")
+                sleep(0.4)
+                ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
+                terminal.expect("OUT ICMP", "IN ICMP")
+                terminal.keys("/", "C-u")
+                terminal.text("observed=beta/b0 type=ICMP direction=out")
+                terminal.keys("Enter", "F4", "C-u")
+                journal_export = "/tmp/vis-virt-net-journal.json"
+                terminal.text(journal_export)
+                terminal.keys("Enter")
+                terminal.expect(f"Exported to {journal_export}")
+                journal = json.loads(host("cat", journal_export))
+                assert journal["source"] == "scope_journal"
+                assert len(journal["packets"]) >= 3
+                assert all(p["link_type"] == 276 and p["observed"] == {"namespace": "beta", "interface": "b0"}
+                           and p["direction"] == "out" for p in journal["packets"])
+                persisted = host("cat", "/var/lib/vis-virt-net/packet-journal.jsonl")
+                assert any(p["observed"]["namespace"] == "beta" for p in map(json.loads, persisted.splitlines()))
+                terminal.escape()
+                print("PASS automatic scoped journal and filtered on-disk export")
                 terminal.keys("F6", "F2")
                 terminal.expect("Capturing beta/b0")
                 sleep(0.4)
@@ -310,6 +332,17 @@ def workspace(container):
             terminal.expect("Topology scope")
             terminal.click("▾ beta")
             terminal.expect("Scope beta ▾", "╭ workload", "nested0", "[RT", absent=("╭ current", "╭ alpha", "╭ beta", "Scope stack"))
+            if tcpdump_available:
+                terminal.keys("F7")
+                terminal.expect("Journal on · 2 namespace listeners")
+                terminal.keys("/", "C-u")
+                terminal.text("observed=beta.workload/lo type=ICMP")
+                terminal.keys("Enter")
+                ip("-n", "beta.workload", "link", "set", "lo", "up")
+                ip("netns", "exec", "beta.workload", "ping", "-n", "-c", "2", "-i", "0.2", "-W", "1", "127.0.0.1")
+                terminal.expect("ICMP", "beta.workload/lo (127.0.0.1)")
+                terminal.escape()
+                print("PASS automatic journal includes nested namespace traffic")
             terminal.click("[○ nested0")
             terminal.expect("Namespace  beta.workload", "Scope beta ▾", "╭ workload")
             terminal.click("Scope beta ▾")

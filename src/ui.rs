@@ -18,6 +18,7 @@ pub(super) struct HitAreas {
     pub theme_presets: [Rect; 3],
     pub shortcuts: Rect,
     pub packets: Rect,
+    pub journal: Rect,
     pub tour_button: Rect,
     pub tour: tour::HitAreas,
     operations: [Rect; Verb::ALL.len()],
@@ -86,7 +87,16 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let s = app.scope();
     match &app.mode {
         Mode::Normal | Mode::Theme { .. } => {}
-        Mode::Packets => crate::packet_ui::render(f, overlay, &app.packet_browser, &app.packets),
+        Mode::Packets => {
+            crate::packet_ui::render(f, overlay, &app.packet_browser, &app.packets, None)
+        }
+        Mode::PacketJournal => crate::packet_ui::render(
+            f,
+            overlay,
+            &app.journal_browser,
+            &app.packet_journal.recent,
+            Some(&app.packet_journal),
+        ),
         Mode::PanePicker { pane, item } => pane_picker(f, app, overlay, *pane, *item),
         Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
         Mode::Shortcuts { scroll } => shortcuts(f, app, overlay, *scroll),
@@ -757,6 +767,14 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     if area.right().saturating_sub(x) >= 9 {
         app.hit.packets = toolbar_item(f, area, &mut x, " Packets ", theme::HEADING);
     }
+    if area.right().saturating_sub(x) >= 10 {
+        let label = if app.packet_journal.listeners() > 0 {
+            " Journal● "
+        } else {
+            " Journal "
+        };
+        app.hit.journal = toolbar_item(f, area, &mut x, label, theme::HEADING);
+    }
     if area.height > 1 {
         f.render_widget(
             Block::default()
@@ -948,6 +966,7 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             ("j, r", "Toggle JSON or refresh now"),
             ("e", "Export JSON"),
             ("F6", "Capture and browse packets"),
+            ("F7", "Browse scope packet journal"),
             ("C", "Config / Theme"),
             ("Esc, q, Ctrl-C", "Close menu or exit"),
         ],

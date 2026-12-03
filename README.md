@@ -53,6 +53,12 @@ Use **Create** for namespaces, bridges, veth pairs, dummy links, and VLAN interf
 
 ## Packet capture and history
 
+**Scope journal** (`F7`) records packets as you work. A focused namespace or group records its live namespaces and descendants. In the All namespaces view, it follows the active namespace. Moving between scopes changes what is recorded, and past entries stay in the journal.
+
+- The append-only journal is stored at `/var/lib/vis-virt-net/packet-journal.jsonl`. It survives app restarts. It pauses at 64 MiB and preserves the existing file. To resume after it fills, move or archive the file, then reopen the app or press `F2` in the journal.
+- Use `/`, `F3`, and `F4` in the journal to filter, sort, and export. The browser keeps a recent window of matching records, while export checks the full saved journal for that scope, including past entries from descendants that have since disappeared.
+- `F2` in the journal pauses or resumes recording. Start with `--no-journal` to keep it paused at launch. Scope capture uses [tcpdump's Linux cooked v2 format](https://github.com/the-tcpdump-group/tcpdump-htdocs/blob/master/linktypes/LINKTYPE_LINUX_SLL2.html). One packet can produce separate records at multiple interfaces.
+
 Select an interface or connection, then open **Packets** with `F6`. Press `F2` to start or stop capture on that interface. Closing the browser leaves an active capture running. The app retains up to 10,000 packets or 16 MiB of captured frame data in memory for the session and shows how many records it skipped or evicted.
 
 - Use `↑` and `↓` to select records and `Enter` for details. The detail view includes decoded headers and captured bytes. Use `↑` and `↓` to page through the bytes and `Tab` to toggle the headers.

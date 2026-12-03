@@ -1,6 +1,6 @@
 //! One opt-in capture point, with bounded in-memory history across capture sessions.
 use crate::model::Scope;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::VecDeque,
     io::{self, BufReader, Read},
@@ -18,7 +18,7 @@ const MAX_RECORDS: usize = 10_000;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const SNAPLEN: usize = 262_144;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Endpoint {
     pub namespace: String,
     pub interface: String,
@@ -32,14 +32,14 @@ pub(super) struct Source {
     pub ifindex: i64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Direction {
     In,
     Out,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct Packet {
     pub id: u64,
     pub timestamp_utc: String,
@@ -48,6 +48,7 @@ pub(super) struct Packet {
     pub direction: Direction,
     pub observed: Endpoint,
     pub observed_ifindex: i64,
+    pub observed_process_namespace: bool,
     pub sending_endpoint: Option<Endpoint>,
     pub receiving_endpoint: Option<Endpoint>,
     pub veth_peer_inferred: bool,
@@ -55,13 +56,17 @@ pub(super) struct Packet {
     pub original_length: u32,
     pub captured_length: usize,
     pub metadata: Metadata,
-    #[serde(rename = "frame_hex", serialize_with = "serialize_hex")]
+    #[serde(
+        rename = "frame_hex",
+        serialize_with = "serialize_hex",
+        deserialize_with = "deserialize_hex"
+    )]
     bytes: Vec<u8>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Metadata {
-    pub protocol: &'static str,
+    pub protocol: std::borrow::Cow<'static, str>,
     pub ethertype: Option<u16>,
     pub vlan_ids: Vec<u16>,
     pub source_mac: Option<String>,
@@ -115,9 +120,22 @@ fn serialize_hex<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S:
     serializer.serialize_str(&hex)
 }
 
+fn deserialize_hex<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    let hex = String::deserialize(deserializer)?;
+    if hex.len() % 2 != 0 || hex.len() > SNAPLEN * 2 || !hex.is_ascii() {
+        return Err(serde::de::Error::custom("invalid frame length"));
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|index| {
+            u8::from_str_radix(&hex[index..index + 2], 16).map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
 fn decode(link: u16, frame: &[u8]) -> Metadata {
     let mut m = Metadata {
-        protocol: "Unknown",
+        protocol: "Unknown".into(),
         ..Metadata::default()
     };
     let (mut kind, mut start) = match link {
@@ -129,7 +147,7 @@ fn decode(link: u16, frame: &[u8]) -> Metadata {
                     .collect::<Vec<_>>()
                     .join(":")
             };
-            m.protocol = "Ethernet";
+            m.protocol = "Ethernet".into();
             m.destination_mac = Some(mac(&frame[..6]));
             m.source_mac = Some(mac(&frame[6..12]));
             (u16::from_be_bytes([frame[12], frame[13]]), 14)
@@ -161,7 +179,7 @@ fn decode(link: u16, frame: &[u8]) -> Metadata {
     let ip = &frame[start..];
     let (mut proto, mut offset) = match kind {
         0x0800 if ip.len() >= 20 && ip[0] >> 4 == 4 => {
-            m.protocol = "IPv4";
+            m.protocol = "IPv4".into();
             m.source_ip = Some(Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]).to_string());
             m.destination_ip = Some(Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]).to_string());
             m.hop_limit = Some(ip[8]);
@@ -175,7 +193,7 @@ fn decode(link: u16, frame: &[u8]) -> Metadata {
             (ip[9], offset)
         }
         0x86dd if ip.len() >= 40 && ip[0] >> 4 == 6 => {
-            m.protocol = "IPv6";
+            m.protocol = "IPv6".into();
             let address =
                 |bytes: &[u8]| Ipv6Addr::from(<[u8; 16]>::try_from(bytes).unwrap()).to_string();
             m.source_ip = Some(address(&ip[8..24]));
@@ -185,7 +203,7 @@ fn decode(link: u16, frame: &[u8]) -> Metadata {
             (ip[6], 40)
         }
         0x0806 => {
-            m.protocol = "ARP";
+            m.protocol = "ARP".into();
             if let Some(arp) = ip.get(..8) {
                 m.arp_operation = Some(u16::from_be_bytes([arp[6], arp[7]]));
                 if arp[2..6] == [0x08, 0x00, 6, 4] && ip.len() >= 28 {
@@ -229,8 +247,9 @@ fn decode(link: u16, frame: &[u8]) -> Metadata {
         58 => "ICMPv6",
         47 => "GRE",
         50 => "ESP",
-        _ => m.protocol,
-    };
+        _ => return m,
+    }
+    .into();
     let Some(layer) = ip.get(offset..) else {
         return m;
     };
@@ -259,7 +278,7 @@ fn decode(link: u16, frame: &[u8]) -> Metadata {
 fn read_pcap(
     mut read: impl Read,
     source: &Source,
-    direction: Direction,
+    direction: Option<Direction>,
     mut emit: impl FnMut(Packet),
 ) -> io::Result<()> {
     fn invalid(message: &str) -> io::Error {
@@ -300,6 +319,19 @@ fn read_pcap(
         }
         let mut bytes = vec![0; len];
         read.read_exact(&mut bytes)?;
+        let (direction, observed_ifindex) = match direction {
+            Some(direction) => (direction, source.ifindex),
+            None if link_type == 276 && bytes.len() >= 20 => {
+                let index = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                let direction = if bytes[10] == 4 {
+                    Direction::Out
+                } else {
+                    Direction::In
+                };
+                (direction, i64::from(index))
+            }
+            None => continue,
+        };
         let (sending_endpoint, receiving_endpoint) = match direction {
             Direction::Out => (Some(source.observed.clone()), source.peer.clone()),
             Direction::In => (source.peer.clone(), Some(source.observed.clone())),
@@ -313,7 +345,8 @@ fn read_pcap(
             nanoseconds,
             direction,
             observed: source.observed.clone(),
-            observed_ifindex: source.ifindex,
+            observed_ifindex,
+            observed_process_namespace: source.process_namespace,
             sending_endpoint,
             receiving_endpoint,
             veth_peer_inferred: source.peer.is_some(),
@@ -326,15 +359,15 @@ fn read_pcap(
     }
 }
 
-struct Reader {
+pub(super) struct Reader {
     child: Child,
     packet_thread: JoinHandle<()>,
     diagnostics_thread: JoinHandle<String>,
 }
 impl Reader {
-    fn launch(
+    pub fn launch(
         source: Source,
-        direction: Direction,
+        direction: Option<Direction>,
         send: SyncSender<Packet>,
         losses: Arc<AtomicU64>,
     ) -> io::Result<Self> {
@@ -345,24 +378,29 @@ impl Reader {
             command.args(["netns", "exec", &source.observed.namespace, "tcpdump"]);
             command
         };
-        let mut child = command
-            .args([
-                "-p",
-                "-U",
-                "--immediate-mode",
-                "-s",
-                "0",
-                "--nano",
-                "-i",
-                &source.observed.interface,
+        command.args([
+            "-p",
+            "-U",
+            "--immediate-mode",
+            "-s",
+            "0",
+            "--nano",
+            "-i",
+            &source.observed.interface,
+        ]);
+        if let Some(direction) = direction {
+            command.args([
                 "-Q",
                 match direction {
                     Direction::In => "in",
                     Direction::Out => "out",
                 },
-                "-w",
-                "-",
-            ])
+            ]);
+        } else {
+            command.args(["-y", "LINUX_SLL2"]);
+        }
+        let mut child = command
+            .args(["-w", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -388,7 +426,11 @@ impl Reader {
         })
     }
 
-    fn finish(mut self) -> String {
+    pub fn exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
+    pub fn finish(mut self) -> String {
         // Let tcpdump flush the stream and report kernel drops. It owns no child processes.
         if self.child.try_wait().ok().flatten().is_none() {
             unsafe {
@@ -451,7 +493,7 @@ impl History {
         for direction in [Direction::In, Direction::Out] {
             match Reader::launch(
                 source.clone(),
-                direction,
+                Some(direction),
                 self.sender.clone(),
                 self.losses.clone(),
             ) {
@@ -504,16 +546,23 @@ impl History {
     }
 
     fn drain(&mut self) {
-        for mut packet in self.receiver.try_iter().take(512) {
-            packet.id = self.next_id;
-            self.next_id += 1;
-            self.bytes += packet.captured_length;
-            self.packets.push_back(packet);
-            while self.packets.len() > MAX_RECORDS || self.bytes > MAX_BYTES {
-                if let Some(old) = self.packets.pop_front() {
-                    self.bytes -= old.captured_length;
-                    self.evicted += 1;
-                }
+        for _ in 0..512 {
+            let Ok(packet) = self.receiver.try_recv() else {
+                break;
+            };
+            self.remember(packet);
+        }
+    }
+
+    pub fn remember(&mut self, mut packet: Packet) {
+        packet.id = self.next_id;
+        self.next_id += 1;
+        self.bytes += packet.captured_length;
+        self.packets.push_back(packet);
+        while self.packets.len() > MAX_RECORDS || self.bytes > MAX_BYTES {
+            if let Some(old) = self.packets.pop_front() {
+                self.bytes -= old.captured_length;
+                self.evicted += 1;
             }
         }
     }
@@ -636,7 +685,7 @@ mod tests {
             ifindex: 42,
         };
         let mut captured = None;
-        read_pcap(pcap.as_slice(), &source, Direction::In, |packet| {
+        read_pcap(pcap.as_slice(), &source, Some(Direction::In), |packet| {
             captured = Some(packet)
         })
         .unwrap();

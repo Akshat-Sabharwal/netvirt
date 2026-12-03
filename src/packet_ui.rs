@@ -1,6 +1,7 @@
 use crate::{
     center, export,
     packet::{Direction, Endpoint, History, Packet},
+    packet_journal::Journal,
     theme, ui,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -86,11 +87,12 @@ pub(super) enum Request {
     Stay,
     Close,
     Toggle,
+    RefreshJournal,
     Saved(String),
 }
 
 #[derive(Default)]
-struct Filter {
+pub(super) struct Filter {
     from: Vec<String>,
     to: Vec<String>,
     types: Vec<String>,
@@ -101,7 +103,7 @@ struct Filter {
 }
 
 impl Filter {
-    fn parse(input: &str) -> Result<Self, String> {
+    pub fn parse(input: &str) -> Result<Self, String> {
         let mut filter = Self::default();
         for term in shell_words::split(input).map_err(|_| "Check filter quoting")? {
             let (key, value) = term.split_once('=').ok_or("Use field=value filters")?;
@@ -131,7 +133,7 @@ impl Filter {
         Ok(filter)
     }
 
-    fn matches(&self, packet: &Packet) -> bool {
+    pub fn matches(&self, packet: &Packet) -> bool {
         let matches = |terms: &[String],
                        endpoint: Option<&Endpoint>,
                        ip: Option<&str>,
@@ -238,6 +240,11 @@ fn filtered<'a>(history: &'a History, query: &str, sort: Sort) -> Result<Vec<&'a
         .iter()
         .filter(|p| filter.matches(p))
         .collect();
+    sort_records(&mut records, sort);
+    Ok(records)
+}
+
+fn sort_records(records: &mut [&Packet], sort: Sort) {
     records.sort_by(|a, b| {
         let primary = match sort {
             Sort::Sender => endpoint_key(a.sending_endpoint.as_ref())
@@ -246,7 +253,7 @@ fn filtered<'a>(history: &'a History, query: &str, sort: Sort) -> Result<Vec<&'a
             Sort::Receiver => endpoint_key(a.receiving_endpoint.as_ref())
                 .cmp(&endpoint_key(b.receiving_endpoint.as_ref()))
                 .then(a.metadata.destination_ip.cmp(&b.metadata.destination_ip)),
-            Sort::Protocol => a.metadata.protocol.cmp(b.metadata.protocol),
+            Sort::Protocol => a.metadata.protocol.cmp(&b.metadata.protocol),
             _ => std::cmp::Ordering::Equal,
         };
         let stamp = |packet: &Packet| (packet.unix_seconds, packet.nanoseconds);
@@ -258,12 +265,12 @@ fn filtered<'a>(history: &'a History, query: &str, sort: Sort) -> Result<Vec<&'a
             }
         })
     });
-    Ok(records)
 }
 
 #[derive(Serialize)]
 struct Document<'a> {
     format_version: u8,
+    source: &'static str,
     filter: &'a str,
     sort: Sort,
     evicted: u64,
@@ -273,6 +280,20 @@ struct Document<'a> {
 }
 
 impl Browser {
+    pub fn journal() -> Self {
+        Self {
+            path: "scope-packets.json".into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn journal_filter(&mut self) -> Filter {
+        self.row = 0;
+        self.page = None;
+        self.frozen = None;
+        Filter::parse(&self.filter).unwrap_or_default()
+    }
+
     pub fn input(&mut self) -> Option<&mut String> {
         match self.field {
             Field::Filter => Some(&mut self.filter),
@@ -281,7 +302,7 @@ impl Browser {
         }
     }
 
-    pub fn key(&mut self, key: KeyEvent, history: &History) -> Request {
+    pub fn key(&mut self, key: KeyEvent, history: &History, journal: Option<&Journal>) -> Request {
         let editing_filter = matches!(self.field, Field::Filter);
         if let Some(input) = self.input() {
             match key.code {
@@ -292,24 +313,13 @@ impl Browser {
                     } else {
                         self.field = Field::List;
                         self.row = 0;
+                        if journal.is_some() {
+                            return Request::RefreshJournal;
+                        }
                     }
                 }
                 KeyCode::Enter => {
-                    let result = filtered(history, &self.filter, self.sort).and_then(|packets| {
-                        export::save(
-                            Path::new(&self.path),
-                            &Document {
-                                format_version: 1,
-                                filter: &self.filter,
-                                sort: self.sort,
-                                evicted: history.evicted,
-                                queue_dropped: history.queue_dropped(),
-                                kernel_dropped_reported: history.kernel_dropped,
-                                packets,
-                            },
-                        )
-                        .map_err(|error| error.to_string())
-                    });
+                    let result = self.save(history, journal);
                     self.message = match result {
                         Ok(()) => {
                             self.field = Field::List;
@@ -407,6 +417,48 @@ impl Browser {
         let id = self.frozen?;
         history.packets.iter().find(|packet| packet.id == id)
     }
+
+    fn save(&self, history: &History, journal: Option<&Journal>) -> Result<(), String> {
+        let mut archive = Vec::new();
+        let packets = if let Some(journal) = journal {
+            let filter = Filter::parse(&self.filter)?;
+            journal
+                .records(|packet| {
+                    if filter.matches(&packet) {
+                        archive.push(packet);
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            let mut packets: Vec<_> = archive.iter().collect();
+            sort_records(&mut packets, self.sort);
+            packets
+        } else {
+            filtered(history, &self.filter, self.sort)?
+        };
+        export::save(
+            Path::new(&self.path),
+            &Document {
+                format_version: 1,
+                source: if journal.is_some() {
+                    "scope_journal"
+                } else {
+                    "manual_capture"
+                },
+                filter: &self.filter,
+                sort: self.sort,
+                evicted: if journal.is_some() {
+                    0
+                } else {
+                    history.evicted
+                },
+                queue_dropped: journal
+                    .map_or_else(|| history.queue_dropped(), Journal::queue_dropped),
+                kernel_dropped_reported: history.kernel_dropped,
+                packets,
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
 }
 
 fn display_end(
@@ -458,36 +510,63 @@ fn tail(input: &str, width: u16) -> String {
     chars.into_iter().collect()
 }
 
-pub(super) fn render(frame: &mut Frame, area: Rect, browser: &Browser, history: &History) {
+pub(super) fn render(
+    frame: &mut Frame,
+    area: Rect,
+    browser: &Browser,
+    history: &History,
+    journal: Option<&Journal>,
+) {
     let rect = center(area, 118, area.height.saturating_sub(2));
     frame.render_widget(Clear, rect);
-    let block =
-        ui::panel(" Packets ", true).padding(Padding::horizontal(ui::dialog_inset(rect.width)));
+    let title = journal.map_or_else(
+        || " Packets ".into(),
+        |journal| format!(" Scope packet journal · {} ", journal.scope_label()),
+    );
+    let block = ui::panel(title, true).padding(Padding::horizontal(ui::dialog_inset(rect.width)));
     let body = block.inner(rect);
     frame.render_widget(block, rect);
     if body.height < 6 {
         return;
     }
     let row = |offset| Rect::new(body.x, body.y + offset, body.width, 1);
-    let status = history.active().map_or_else(
-        || "Capture stopped".into(),
-        |source| format!("Capturing {}/{}", source.namespace, source.interface),
-    );
+    let status = if let Some(journal) = journal {
+        if journal.enabled() {
+            format!("Journal on · {} namespace listeners", journal.listeners())
+        } else {
+            "Journal paused".into()
+        }
+    } else {
+        history.active().map_or_else(
+            || "Capture stopped".into(),
+            |source| format!("Capturing {}/{}", source.namespace, source.interface),
+        )
+    };
+    let count = if journal.is_some() {
+        format!(
+            "{} recent · F4 exports full scope history",
+            history.packets.len()
+        )
+    } else {
+        format!(
+            "{} retained · {} skipped",
+            history.packets.len(),
+            history.evicted + history.kernel_dropped + history.queue_dropped()
+        )
+    };
     frame.render_widget(
-        Line::styled(
-            format!(
-                "{status} · {} retained · {} skipped",
-                history.packets.len(),
-                history.evicted + history.kernel_dropped + history.queue_dropped()
-            ),
-            theme::HEADING,
-        ),
+        Line::styled(format!("{status} · {count}"), theme::HEADING),
         row(0),
     );
     let sort = browser.sort.label();
+    let toggle = if journal.is_some() {
+        "Pause/Resume"
+    } else {
+        "Capture"
+    };
     frame.render_widget(
         Line::raw(format!(
-            "F2 Capture   F3 Sort: {sort}   / Filter   F4 Export   Enter Detail   Esc Back"
+            "F2 {toggle}   F3 Sort: {sort}   / Filter   F4 Export   Enter Detail   Esc Back"
         )),
         row(1),
     );
@@ -507,6 +586,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, browser: &Browser, history: 
     let error = !browser.message.is_empty();
     let footer = if error {
         browser.message.as_str()
+    } else if let Some(journal) = journal.filter(|j| !j.notice.is_empty()) {
+        &journal.notice
     } else if !history.notice.is_empty() {
         &history.notice
     } else if matches!(browser.field, Field::Path) {
@@ -593,7 +674,11 @@ pub(super) fn render(frame: &mut Frame, area: Rect, browser: &Browser, history: 
 
     match filtered(history, &browser.filter, browser.sort) {
         Ok(records) if records.is_empty() => frame.render_widget(
-            Line::raw("No matching packets. Select an interface or connection and press F2."),
+            Line::raw(if journal.is_some() {
+                "No matching packets in this scope."
+            } else {
+                "No matching packets. Select an interface or connection and press F2."
+            }),
             results,
         ),
         Ok(records) => {
