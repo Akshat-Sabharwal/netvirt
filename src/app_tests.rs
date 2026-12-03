@@ -536,10 +536,14 @@ fn a_dragged_pane_docks_above_another_and_resizes_independently() {
 #[test]
 fn pane_buttons_offer_a_view_picker_and_close_without_resizing() {
     let mut fixture = Fixture::new();
-    frame(&mut fixture.app, 160, 40);
+    let screen = frame(&mut fixture.app, 160, 40).join("\n");
+    assert!(screen.contains("[+ Add]  [× Close]"));
+    let add = fixture.app.hit.pane_add[1];
+    let close = fixture.app.hit.pane_close[1];
+    assert!(add.width > 1 && close.width > 1);
+    assert!(close.x - add.right() >= 2);
     let original = fixture.app.hit.pane_frames;
-    let add = fixture.app.hit.pane_add[1].as_position();
-    click(&mut fixture.app, add, MouseButton::Left);
+    click(&mut fixture.app, add.as_position(), MouseButton::Left);
     assert_eq!(fixture.app.workspace.views.len(), 2);
     let picker = frame(&mut fixture.app, 160, 40).join("\n");
     assert!(picker.contains("Add pane") && picker.contains("Network Explorer"));
@@ -557,6 +561,148 @@ fn pane_buttons_offer_a_view_picker_and_close_without_resizing() {
         [View::Topology, View::Inspector]
     );
     assert_eq!(fixture.app.hit.pane_frames, original);
+}
+
+#[test]
+fn dragging_between_titles_swaps_positions_in_each_preset() {
+    for preset in [Preset::Columns, Preset::Rows, Preset::Grid] {
+        let mut fixture = Fixture::new();
+        fixture.app.demo = true;
+        fixture.key(KeyCode::Char('P'));
+        fixture.key(KeyCode::Enter);
+        fixture.key(KeyCode::F(7));
+        fixture.app.workspace.apply_preset(preset);
+        frame(&mut fixture.app, 180, 58);
+        let original = fixture.app.hit.pane_frames;
+        let from = fixture.app.hit.pane_titles[0].as_position();
+        let to = fixture.app.hit.pane_titles[3].as_position();
+        mouse(
+            &mut fixture.app,
+            from,
+            MouseEventKind::Down(MouseButton::Left),
+        );
+        mouse(
+            &mut fixture.app,
+            to,
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        let preview = frame(&mut fixture.app, 180, 58).join("\n");
+        assert!(preview.contains("Swap panes") && preview.contains("Traffic ▾"));
+        assert_eq!(fixture.app.hit.pane_frames, original);
+        mouse(&mut fixture.app, to, MouseEventKind::Up(MouseButton::Left));
+        frame(&mut fixture.app, 180, 58);
+        assert_eq!(fixture.app.workspace.views[0], View::Traffic);
+        assert_eq!(fixture.app.workspace.views[3], View::Topology);
+        assert_eq!(fixture.app.workspace.focused, 3);
+        assert_eq!(fixture.app.hit.pane_frames, original);
+    }
+}
+
+#[test]
+fn shift_drag_swaps_at_a_docking_edge_and_escape_cancels() {
+    let mut fixture = Fixture::new();
+    frame(&mut fixture.app, 160, 40);
+    let arrangement = fixture.app.workspace.saved();
+    let from = fixture.app.hit.pane_titles[0].as_position();
+    let pane = fixture.app.hit.pane_frames[1];
+    let to = Position::new(pane.x + pane.width / 2, pane.y + 1);
+    mouse(
+        &mut fixture.app,
+        from,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    mouse(
+        &mut fixture.app,
+        to,
+        MouseEventKind::Drag(MouseButton::Left),
+    );
+    assert!(frame(&mut fixture.app, 160, 40)
+        .join("\n")
+        .contains("Dock above"));
+    fixture.key(KeyCode::Esc);
+    mouse(&mut fixture.app, to, MouseEventKind::Up(MouseButton::Left));
+    assert_eq!(fixture.app.workspace.saved(), arrangement);
+
+    mouse(
+        &mut fixture.app,
+        from,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    for kind in [
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        mouse_with_modifiers(&mut fixture.app, to, kind, KeyModifiers::SHIFT);
+    }
+    assert_eq!(
+        fixture.app.workspace.views,
+        [View::Inspector, View::Topology]
+    );
+}
+
+#[test]
+fn narrow_and_maximized_views_can_drag_to_hidden_panes() {
+    for (width, height, maximize) in [(34, 16, false), (160, 40, true)] {
+        let mut fixture = Fixture::new();
+        if maximize {
+            fixture.key(KeyCode::Char('Z'));
+        }
+        frame(&mut fixture.app, width, height);
+        assert!(fixture.app.hit.pane_frames[1].is_empty());
+        let from = fixture.app.hit.pane_titles[0].as_position();
+        let to = fixture.app.move_slots()[1].1.as_position();
+        mouse(
+            &mut fixture.app,
+            from,
+            MouseEventKind::Down(MouseButton::Left),
+        );
+        mouse(
+            &mut fixture.app,
+            to,
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        let preview = frame(&mut fixture.app, width, height).join("\n");
+        assert!(preview.contains("Swap panes") && preview.contains("▸ Inspector"));
+        mouse(&mut fixture.app, to, MouseEventKind::Up(MouseButton::Left));
+        assert_eq!(
+            fixture.app.workspace.views,
+            [View::Inspector, View::Topology]
+        );
+        assert_eq!(fixture.app.workspace.focused_view(), View::Topology);
+        assert_eq!(fixture.app.workspace.zoomed, maximize);
+    }
+}
+
+#[test]
+fn keyboard_move_cycles_targets_and_can_dock_or_swap() {
+    let mut fixture = Fixture::new();
+    fixture.key(KeyCode::Char('P'));
+    fixture.key(KeyCode::Enter);
+    frame(&mut fixture.app, 160, 45);
+    assert_eq!(fixture.app.workspace.focused_view(), View::Explorer);
+    let original = fixture.app.workspace.saved();
+    fixture.key(KeyCode::Char('M'));
+    fixture.key(KeyCode::BackTab);
+    assert!(matches!(fixture.app.mode, Mode::MovePane { target: 0, .. }));
+    fixture.key(KeyCode::Esc);
+    assert_eq!(fixture.app.workspace.saved(), original);
+    fixture.key(KeyCode::Char('M'));
+    fixture.key(KeyCode::Tab);
+    fixture.key(KeyCode::Up);
+    assert!(frame(&mut fixture.app, 160, 45)
+        .join("\n")
+        .contains("Dock above"));
+    fixture.key(KeyCode::Enter);
+    frame(&mut fixture.app, 160, 45);
+    assert!(fixture.app.hit.pane_frames[2].bottom() < fixture.app.hit.pane_frames[0].y);
+    fixture.key(KeyCode::Char('M'));
+    fixture.key(KeyCode::Left);
+    fixture.key(KeyCode::Char(' '));
+    fixture.key(KeyCode::Enter);
+    assert_eq!(
+        fixture.app.workspace.views,
+        [View::Explorer, View::Inspector, View::Topology]
+    );
 }
 
 #[test]

@@ -83,7 +83,7 @@ impl Preset {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Dock {
     Left,
     Right,
@@ -94,24 +94,29 @@ pub(super) enum Dock {
 
 impl Dock {
     pub fn at(bounds: Rect, point: Position) -> Self {
-        let fraction = |offset: u16, span: u16| u32::from(offset) * 100 / u32::from(span.max(1));
-        let x = fraction(point.x.saturating_sub(bounds.x), bounds.width);
-        let y = fraction(point.y.saturating_sub(bounds.y), bounds.height);
+        let x = point.x.saturating_sub(bounds.x);
+        let y = point.y.saturating_sub(bounds.y);
+        let columns = (bounds.width / 4).min(3);
+        let rows = (bounds.height / 4).min(2);
         let edges = [
-            (x, Self::Left),
-            (100 - x.min(100), Self::Right),
-            (y, Self::Above),
-            (100 - y.min(100), Self::Below),
+            (x, columns, Self::Left),
+            (
+                bounds.right().saturating_sub(point.x.saturating_add(1)),
+                columns,
+                Self::Right,
+            ),
+            (y, rows, Self::Above),
+            (
+                bounds.bottom().saturating_sub(point.y.saturating_add(1)),
+                rows,
+                Self::Below,
+            ),
         ];
-        let (distance, side) = edges
+        edges
             .into_iter()
-            .min_by_key(|(distance, _)| *distance)
-            .unwrap();
-        if distance < 25 {
-            side
-        } else {
-            Self::Swap
-        }
+            .filter(|(distance, margin, _)| distance < margin)
+            .min_by_key(|(distance, _, _)| *distance)
+            .map_or(Self::Swap, |(_, _, side)| side)
     }
 
     pub fn label(self) -> &'static str {
@@ -450,7 +455,7 @@ impl Workspace {
         self.finish_structure();
     }
 
-    fn order(&self) -> Vec<usize> {
+    pub fn order(&self) -> Vec<usize> {
         let mut panes = Vec::with_capacity(self.views.len());
         self.tree.visit(&mut |pane| panes.push(pane));
         panes
@@ -562,7 +567,7 @@ impl Workspace {
     }
 
     pub fn docked(&self, source: usize, target: usize, side: Dock, area: Rect) -> Option<Self> {
-        if source == target || self.zoomed {
+        if source == target {
             return None;
         }
         let mut next = self.clone();
@@ -572,11 +577,9 @@ impl Workspace {
             Dock::Left => (Axis::Columns, true),
             Dock::Right => (Axis::Columns, false),
             Dock::Swap => {
-                let was_fitted = self.tree.minimum(&self.views).fits(area);
                 next.views.swap(source, target);
                 next.focused = target;
-                next.finish_structure();
-                return (!was_fitted || next.tree.minimum(&next.views).fits(area)).then_some(next);
+                return Some(next);
             }
         };
         let view = next.views[source];

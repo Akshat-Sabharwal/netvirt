@@ -37,9 +37,11 @@ Press `e` or click **Export** to save JSON. The default path is `network-export.
 
 **Network Explorer** is the expandable list of interfaces, routes, and policy rules for the active namespace. Use `←` and `→` to collapse or expand a section and `Enter` to follow a peer or route to its interface. Press `j` to toggle raw JSON in Inspector. Interface state is green for `UP`, red for `DOWN`, and neutral when undetermined. IP addresses and prefixes are cyan, gateways (`via`) are magenta, and interface fields such as `dev` are blue.
 
-Use **+** or `P` to choose a view to add, and **×** or `X` to close a pane. Click a title or press `p` to change the view in that slot. Drag the title over another pane to preview the layout. Drop at an edge to dock or in the center to swap. Press `Esc` to cancel a drag.
+Use **+ Add** or `P` to choose a view to add, and **× Close** or `X` to close a pane. Click a title or press `p` to change the view in that slot. Drag a pane by its title or grip. Drop on another title or inside a pane to swap positions. Drop along an edge or divider to dock when space allows. Hold `Shift` to swap anywhere on the target. When only one pane is visible, dragging opens a list of destinations. Press `Esc` to cancel.
 
-Drag the divider between panes to resize that split. **Alt + arrows** moves the nearest divider on that axis. Panes keep enough room for their contents and share the available space. **Layout** (`L`) offers Grid, Side by side, Stacked, and a reset to the original workspace. Use `Z` to maximize or restore the focused pane, and `Tab` to cycle focus.
+Press `M` to move the focused pane with the keyboard. Use `Tab` or `Shift+Tab` to choose a destination, use the arrows to pick a docking edge or `Space` to swap, then press `Enter` to apply. `Esc` cancels.
+
+Drag the divider between panes to resize that split. **Alt + arrows** moves the nearest divider on that axis. Panes keep enough room for their contents and share the available space. **Layout** (`L`) offers Grid, Side by side, Stacked, and a reset to the original workspace. Use `Z` to maximize or restore the focused pane, and `Tab` or `Shift+Tab` to cycle focus.
 
 When the terminal shrinks, a temporary compact layout takes over. On very small terminals, `Tab` switches between full-size panes. Widen the terminal to recover your arrangement. The live app saves pane arrangement and divider sizes to `/var/lib/vis-virt-net/layout.json`.
 

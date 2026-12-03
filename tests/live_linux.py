@@ -398,6 +398,21 @@ def workspace(container):
             terminal.keys("Down", "Enter")
             titles = terminal.expect("Topology ▾", "Inspector ▾", absent=("Pane view",)).splitlines()[2]
             assert titles.index("Topology ▾") < titles.index("Inspector ▾")
+            col, row = terminal.location("Topology ▾")
+            target, _ = terminal.location("Inspector ▾")
+            terminal.drag(col, row, target - col)
+            for _ in range(20):
+                titles = terminal.screen().splitlines()[2]
+                if titles.index("Inspector ▾") < titles.index("Topology ▾"):
+                    break
+                sleep(0.08)
+            else:
+                raise AssertionError(terminal.screen())
+            terminal.keys("M")
+            terminal.expect("Swap panes", "Move pane")
+            terminal.keys("Enter")
+            titles = terminal.expect("Topology ▾", "Inspector ▾", absent=("Swap panes",)).splitlines()[2]
+            assert titles.index("Topology ▾") < titles.index("Inspector ▾")
             divider, row = terminal.location("↔")
             terminal.drag(divider, row, 8)
             for _ in range(20):

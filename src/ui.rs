@@ -1,5 +1,5 @@
 use super::{
-    action_ui, center, diagram, offset, theme, tour, workspace::View, App, CanvasFocus, Mode,
+    action_ui, center, diagram, offset, theme, tour, workspace::View, App, CanvasFocus, Dock, Mode,
 };
 use crate::actions::Verb;
 use ratatui::{
@@ -85,8 +85,18 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     operation_bar(f, app, operations, slots);
     let presentation = draw_workspace(f, app, workspace);
     if status.height > 0 {
-        let message = if app.pane_move.is_some_and(|(_, _, point)| point.is_some()) {
-            "Drag to a pane edge to dock or to the center to swap · Esc cancel"
+        let message = if app
+            .pane_move
+            .as_ref()
+            .is_some_and(|drag| drag.pointer.is_some())
+        {
+            if app.move_menu().is_some() {
+                "Drop on a pane name to swap positions · Esc cancel"
+            } else {
+                "Drop on a title or inside to swap · edge to dock · Shift forces swap · Esc cancel"
+            }
+        } else if matches!(app.mode, Mode::MovePane { .. }) {
+            "Move pane · Tab target · arrows dock · Space swap · Enter apply · Esc cancel"
         } else if app.workspace.dragging.is_some() {
             "Resizing divider · Esc cancel"
         } else if matches!(app.mode, Mode::LayoutPicker { .. }) {
@@ -109,7 +119,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let overlay = Rect::new(area.x, area.y, area.width, status.y.saturating_sub(area.y));
     let s = app.scope();
     match &app.mode {
-        Mode::Normal | Mode::Theme { .. } => {}
+        Mode::Normal | Mode::Theme { .. } | Mode::MovePane { .. } => {}
         Mode::LayoutPicker { cursor } => layout_picker(f, app, overlay, *cursor),
         Mode::TrafficScope { cursor } => traffic_scope_picker(f, app, overlay, *cursor),
         Mode::PanePicker { pane, item, add } => pane_picker(f, app, overlay, *pane, *item, *add),
@@ -300,6 +310,8 @@ fn draw_workspace(
 ) -> crate::workspace::Presentation {
     app.hit.workspace = area;
     let split = app.workspace.layout(area);
+    let can_close = app.workspace.views.len() > 1;
+    let can_add = app.workspace.views.len() < View::ALL.len();
     app.hit.dividers = split.dividers.clone();
     for (index, divider) in split.dividers.into_iter().enumerate() {
         draw_divider(
@@ -315,18 +327,31 @@ fn draw_workspace(
             continue;
         }
         let view = app.workspace.views[index];
-        let control_width = 2
-            + u16::from(app.workspace.views.len() > 1)
-            + u16::from(!app.workspace.missing().is_empty());
+        let (add_label, close_label, gap) = match bounds.width {
+            55.. => ("[+ Add]", "[× Close]", 2),
+            36.. => ("[ + ]", "[ × ]", 2),
+            _ => ("[+]", "[×]", 1),
+        };
+        let add_width = if can_add {
+            Line::raw(add_label).width() as u16
+        } else {
+            0
+        };
+        let close_width = if can_close {
+            Line::raw(close_label).width() as u16
+        } else {
+            0
+        };
+        let controls = add_width + close_width + if can_add && can_close { gap } else { 0 };
+        let free = bounds.width.saturating_sub(controls + 2);
         let label = match view {
-            View::Topology if bounds.width < 23 => "Topo",
-            View::Explorer if bounds.width < 23 => "Explorer",
-            View::Inspector if app.show_output && bounds.width >= 21 => "Command output",
+            View::Topology if free < 21 => "Topo",
+            View::Explorer if free < 22 => "Explorer",
+            View::Inspector if app.show_output && free >= 20 => "Command output",
             _ => view.label(),
         };
-        let title = format!(" {label} ▾ ");
-        let title_width =
-            (Line::raw(&title).width() as u16).min(bounds.width.saturating_sub(control_width));
+        let title = format!(" ⠿ {label} ▾ ");
+        let title_width = (Line::raw(&title).width() as u16).min(free);
         app.hit.pane_titles[index] = Rect::new(
             bounds.x.saturating_add(1),
             bounds.y,
@@ -334,7 +359,7 @@ fn draw_workspace(
             bounds.height.min(1),
         );
         let title = if view == View::Topology {
-            let remaining = bounds.width.saturating_sub(title_width + control_width);
+            let remaining = free.saturating_sub(title_width);
             let scope = app.canvas_scope_name().unwrap_or("All");
             let full = format!("Scope {scope} ▾ ");
             let tab = if Line::raw(&full).width() <= usize::from(remaining) {
@@ -368,31 +393,34 @@ fn draw_workspace(
             View::Inspector => draw_inspector(f, app, body),
             View::Traffic => draw_traffic(f, app, body),
         }
-        if bounds.width >= 7 && bounds.height >= 2 {
-            let mut x = bounds.right() - 2;
-            if app.workspace.views.len() > 1 {
-                let close = Rect::new(x, bounds.y, 1, 1);
+        if controls + 2 <= bounds.width && bounds.height >= 2 {
+            let mut x = bounds.right() - 1;
+            if can_close {
+                x -= close_width;
+                let close = Rect::new(x, bounds.y, close_width, 1);
                 app.hit.pane_close[index] = close;
-                f.render_widget(Line::styled("×", theme::MUTED), close);
-                x -= 1;
+                f.render_widget(
+                    Line::styled(close_label, theme::HEADING.fg(theme::ERROR)),
+                    close,
+                );
+                if can_add {
+                    x -= gap;
+                    f.render_widget(Clear, Rect::new(x, bounds.y, gap, 1));
+                }
             }
-            if !app.workspace.missing().is_empty() {
-                let add = Rect::new(x, bounds.y, 1, 1);
+            if can_add {
+                let add = Rect::new(x - add_width, bounds.y, add_width, 1);
                 app.hit.pane_add[index] = add;
-                f.render_widget(Line::styled("+", theme::FOCUSED), add);
+                f.render_widget(Line::styled(add_label, theme::FOCUSED), add);
             }
         }
     }
-    if let Some((source, _, Some(point))) = app.pane_move {
-        if let Some((dock, next)) = app.pane_drop(source, point) {
-            if let Some(next) = next {
-                layout_preview(f, area, &next, dock.label());
-            } else {
-                let popup = center(area, 41, 3);
-                f.render_widget(Clear, popup);
-                f.render_widget(panel(" Drop needs more room ", true), popup);
-            }
+    if let Some(drag) = &app.pane_move {
+        if let Some((point, swap)) = drag.pointer {
+            pane_move_preview(f, app, drag.source, app.pane_drop(drag.source, point, swap));
         }
+    } else if let Mode::MovePane { target, dock } = app.mode {
+        pane_move_preview(f, app, app.workspace.focused, Some((target, dock)));
     } else if let Mode::LayoutPicker { cursor } = app.mode {
         let mut next = app.workspace.clone();
         let label = if let Some(preset) = crate::workspace::Preset::ALL.get(cursor) {
@@ -405,6 +433,68 @@ fn draw_workspace(
         layout_preview(f, area, &next, label);
     }
     split.presentation
+}
+
+fn pane_move_preview(
+    f: &mut ratatui::Frame,
+    app: &App,
+    source: usize,
+    drop: Option<(usize, Dock)>,
+) {
+    let label = drop.map_or("Move pane", |(target, dock)| {
+        if app
+            .workspace
+            .docked(source, target, dock, app.hit.workspace)
+            .is_some()
+        {
+            dock.label()
+        } else {
+            "Dock needs more room"
+        }
+    });
+    if let Some(menu) = app.move_menu() {
+        f.render_widget(Clear, menu);
+        f.render_widget(panel(format!(" {label} "), true), menu);
+        for (pane, row) in app.move_slots() {
+            let name = app.workspace.views[pane].label();
+            let (marker, style) = if drop.is_some_and(|(target, _)| pane == target) {
+                (" ▸ ", theme::SELECTED)
+            } else if pane == source {
+                (" ⠿ ", theme::FOCUSED)
+            } else {
+                ("   ", Style::default())
+            };
+            f.render_widget(Line::styled(format!("{marker}{name}"), style), row);
+        }
+        return;
+    }
+    pane_move_badge(
+        f,
+        app.hit.pane_frames[source],
+        "Moving pane",
+        theme::FOCUSED,
+    );
+    if let Some((target, dock)) = drop {
+        let pane = app.hit.pane_frames[target];
+        if pane.is_empty() {
+            return;
+        }
+        let edge = match dock {
+            Dock::Left => Rect::new(pane.x, pane.y, 1, pane.height),
+            Dock::Right => Rect::new(pane.right() - 1, pane.y, 1, pane.height),
+            Dock::Above => Rect::new(pane.x, pane.y, pane.width, 1),
+            Dock::Below | Dock::Swap => Rect::new(pane.x, pane.bottom() - 1, pane.width, 1),
+        };
+        f.buffer_mut().set_style(edge, theme::FOCUSED);
+        pane_move_badge(f, pane, label, theme::SELECTED);
+    }
+}
+
+fn pane_move_badge(f: &mut ratatui::Frame, pane: Rect, label: &str, style: Style) {
+    if pane.width > 2 && pane.height > 0 {
+        let line = Rect::new(pane.x + 1, pane.bottom() - 1, pane.width - 2, 1);
+        f.render_widget(Line::styled(format!(" {label} "), style).centered(), line);
+    }
 }
 
 fn layout_preview(
@@ -1159,9 +1249,21 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
         &[
             ("n, t", "Pick a namespace or open the tour"),
             ("Enter", "Focus a frame, follow a peer, or open a branch"),
-            ("Tab, p, P, X", "Focus, choose, add, or close a pane"),
+            ("Tab / Shift+Tab", "Focus next or previous pane"),
+            ("p, P, X", "Change view, add pane, or close pane"),
             ("L, Z", "Choose layout or maximize a pane"),
             ("Alt + arrows", "Move the nearest divider"),
+            (
+                "Drag pane title",
+                "Drop on a title or inside to swap, edge to dock",
+            ),
+            ("Shift + drag", "Swap at any position on the target pane"),
+            ("M", "Move focused pane with the keyboard"),
+            ("Tab, arrows", "In Move, choose a pane or docking edge"),
+            (
+                "Space, Enter, Esc",
+                "In Move, choose swap, apply, or cancel",
+            ),
             ("1, 2, 3, 4", "Namespace, routes, rules, output"),
         ],
         &[

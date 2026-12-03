@@ -115,6 +115,7 @@ impl Worker {
 enum Mode {
     Normal,
     LayoutPicker { cursor: usize },
+    MovePane { target: usize, dock: Dock },
     TrafficScope { cursor: usize },
     Theme { role: usize, channel: usize },
     PanePicker { pane: usize, item: usize, add: bool },
@@ -124,6 +125,12 @@ enum Mode {
     Actions(Wizard),
     Command(String),
     Export { path: String, choice: u8 },
+}
+
+struct PaneDrag {
+    source: usize,
+    start: Position,
+    pointer: Option<(Position, bool)>,
 }
 impl CanvasFocus {
     fn contains(&self, scope: &Scope) -> bool {
@@ -168,7 +175,7 @@ struct App {
     journal_browser: packet_ui::Browser,
     traffic_manual: bool,
     traffic_scope: Option<CanvasFocus>,
-    pane_move: Option<(usize, Position, Option<Position>)>,
+    pane_move: Option<PaneDrag>,
     resize_origin: Option<Workspace>,
     completion: completion::Cycle,
     camera: Option<diagram::Camera>,
@@ -1036,21 +1043,102 @@ impl App {
         }
     }
 
-    fn pane_drop(&self, source: usize, pointer: Position) -> Option<(Dock, Option<Workspace>)> {
-        let target = self
-            .hit
+    fn move_menu(&self) -> Option<Rect> {
+        let visible = self.hit.pane_frames.iter().filter(|pane| !pane.is_empty());
+        (self.workspace.views.len() > 1 && visible.count() == 1).then(|| {
+            let height = self.workspace.views.len() as u16 + 2;
+            center(self.hit.workspace, 38, height)
+        })
+    }
+
+    fn move_slots(&self) -> Vec<(usize, Rect)> {
+        if let Some(menu) = self.move_menu() {
+            let rows = if menu.height >= self.workspace.views.len() as u16 + 2 && menu.width >= 3 {
+                menu.inner(ratatui::layout::Margin::new(1, 1))
+            } else {
+                menu
+            };
+            return self
+                .workspace
+                .order()
+                .into_iter()
+                .take(usize::from(rows.height))
+                .enumerate()
+                .map(|(i, pane)| (pane, Rect::new(rows.x, rows.y + i as u16, rows.width, 1)))
+                .collect();
+        }
+        self.hit
             .pane_frames
             .iter()
-            .position(|area| area.contains(pointer))?;
+            .copied()
+            .enumerate()
+            .filter(|(_, area)| !area.is_empty())
+            .collect()
+    }
+
+    fn pane_drop(&self, source: usize, pointer: Position, swap: bool) -> Option<(usize, Dock)> {
+        let slots = self.move_slots();
+        let menu = self.move_menu().is_some();
+        let (target, bounds) = slots
+            .iter()
+            .copied()
+            .find(|(_, area)| area.contains(pointer))
+            .or_else(|| {
+                if menu || !self.hit.workspace.contains(pointer) {
+                    return None;
+                }
+                // A divider also belongs to the neighboring pane when docking.
+                slots.iter().copied().find(|(pane, area)| {
+                    let x = pointer.x.clamp(area.x, area.right() - 1);
+                    let y = pointer.y.clamp(area.y, area.bottom() - 1);
+                    *pane != source
+                        && pointer.x.abs_diff(x).saturating_add(pointer.y.abs_diff(y)) == 1
+                })
+            })?;
         if source == target {
             return None;
         }
-        let dock = Dock::at(self.hit.pane_frames[target], pointer);
-        Some((
-            dock,
-            self.workspace
-                .docked(source, target, dock, self.hit.workspace),
-        ))
+        if swap || menu || self.hit.pane_titles[target].contains(pointer) {
+            return Some((target, Dock::Swap));
+        }
+        let dock = Dock::at(bounds, pointer);
+        let dock = if dock != Dock::Swap
+            && self
+                .workspace
+                .docked(source, target, dock, self.hit.workspace)
+                .is_none()
+        {
+            Dock::Swap
+        } else {
+            dock
+        };
+        Some((target, dock))
+    }
+
+    fn move_pane(&mut self, source: usize, target: usize, dock: Dock) -> bool {
+        if let Some(next) = self
+            .workspace
+            .docked(source, target, dock, self.hit.workspace)
+        {
+            self.workspace = next;
+            true
+        } else {
+            self.toast("That drop needs more room");
+            false
+        }
+    }
+
+    fn next_move_target(&self, current: usize, reverse: bool) -> usize {
+        let order = self.workspace.order();
+        let step = if reverse { order.len() - 1 } else { 1 };
+        let current = order.iter().position(|pane| *pane == current).unwrap();
+        let next = (current + step) % order.len();
+        let next = if order[next] == self.workspace.focused {
+            (next + step) % order.len()
+        } else {
+            next
+        };
+        order[next]
     }
 
     fn cancel_pane_drag(&mut self) {
@@ -1086,35 +1174,43 @@ impl App {
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
             return true;
         }
+        if self.pane_move.is_some() || self.resize_origin.is_some() {
+            if k.code == KeyCode::Esc {
+                self.cancel_pane_drag();
+            }
+            return false;
+        }
         if matches!(self.mode, Mode::Normal) && self.workspace.focused_view() == View::Traffic {
             let browser = self.traffic_browser();
+            let divider_key = k.modifiers.contains(KeyModifiers::ALT)
+                && matches!(
+                    k.code,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                );
             if k.code == KeyCode::Char('g') && !browser.editing() {
                 self.open_traffic_scope();
                 return false;
             }
             if browser.editing()
                 || (k.code == KeyCode::Tab && browser.showing_detail())
-                || matches!(
-                    k.code,
-                    KeyCode::F(2..=4)
-                        | KeyCode::Char('/')
-                        | KeyCode::Enter
-                        | KeyCode::Esc
-                        | KeyCode::Up
-                        | KeyCode::Down
-                        | KeyCode::Home
-                        | KeyCode::End
-                        | KeyCode::PageUp
-                        | KeyCode::PageDown
-                )
+                || (!divider_key
+                    && matches!(
+                        k.code,
+                        KeyCode::F(2..=4)
+                            | KeyCode::Char('/')
+                            | KeyCode::Enter
+                            | KeyCode::Esc
+                            | KeyCode::Up
+                            | KeyCode::Down
+                            | KeyCode::Home
+                            | KeyCode::End
+                            | KeyCode::PageUp
+                            | KeyCode::PageDown
+                    ))
             {
                 self.traffic_key(k);
                 return false;
             }
-        }
-        if k.code == KeyCode::Esc && (self.pane_move.is_some() || self.resize_origin.is_some()) {
-            self.cancel_pane_drag();
-            return false;
         }
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         if !matches!(k.code, KeyCode::Tab | KeyCode::Char(' ') | KeyCode::Null) {
@@ -1142,6 +1238,12 @@ impl App {
                 KeyCode::Char('n') => self.open_picker(false),
                 KeyCode::Char('p') => self.open_pane_picker(self.workspace.focused),
                 KeyCode::Char('L') => self.mode = Mode::LayoutPicker { cursor: 0 },
+                KeyCode::Char('M') if self.workspace.views.len() > 1 => {
+                    self.mode = Mode::MovePane {
+                        target: self.next_move_target(self.workspace.focused, false),
+                        dock: Dock::Swap,
+                    };
+                }
                 KeyCode::Char('P') if k.kind == KeyEventKind::Press => {
                     self.open_add_pane(self.workspace.focused)
                 }
@@ -1377,6 +1479,30 @@ impl App {
                     _ => {}
                 }
                 self.mode = Mode::Export { path, choice };
+            }
+            Mode::MovePane {
+                mut target,
+                mut dock,
+            } => {
+                match k.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        target = self.next_move_target(target, k.code == KeyCode::BackTab);
+                    }
+                    KeyCode::Left => dock = Dock::Left,
+                    KeyCode::Right => dock = Dock::Right,
+                    KeyCode::Up => dock = Dock::Above,
+                    KeyCode::Down => dock = Dock::Below,
+                    KeyCode::Char(' ') => dock = Dock::Swap,
+                    KeyCode::Enter
+                        if k.kind == KeyEventKind::Press
+                            && self.move_pane(self.workspace.focused, target, dock) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::MovePane { target, dock };
             }
             Mode::PanePicker {
                 pane,
@@ -1836,22 +1962,24 @@ impl App {
             _ => 0,
         };
         let point = Position::new(m.column, m.row);
-        if let Some((pane, start, preview)) = self.pane_move {
+        if let Some(drag) = &mut self.pane_move {
             match m.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
-                    self.pane_move = Some((pane, start, Some(point)));
+                    if point != drag.start || drag.pointer.is_some() {
+                        drag.pointer = Some((point, m.modifiers.contains(KeyModifiers::SHIFT)));
+                    }
                     return;
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
+                    let pane = drag.source;
+                    let click = drag.pointer.is_none() && point == drag.start;
                     self.pane_move = None;
-                    if preview.is_none() && point == start {
+                    if click {
                         self.open_pane_picker(pane);
-                    } else if let Some((_, next)) = self.pane_drop(pane, point) {
-                        if let Some(next) = next {
-                            self.workspace = next;
-                        } else {
-                            self.toast("That drop needs more room");
-                        }
+                    } else if let Some((target, dock)) =
+                        self.pane_drop(pane, point, m.modifiers.contains(KeyModifiers::SHIFT))
+                    {
+                        self.move_pane(pane, target, dock);
                     }
                     return;
                 }
@@ -1956,7 +2084,11 @@ impl App {
                     .iter()
                     .position(|area| down && area.contains(point))
                 {
-                    self.pane_move = Some((pane, point, None));
+                    self.pane_move = Some(PaneDrag {
+                        source: pane,
+                        start: point,
+                        pointer: None,
+                    });
                 } else if let Some(pane) = self
                     .hit
                     .pane_bodies
@@ -1975,6 +2107,16 @@ impl App {
                     self.mode = Mode::LayoutPicker {
                         cursor: step(cursor, wheel, Preset::ALL.len() + 1),
                     };
+                }
+            }
+            Mode::MovePane { target, dock } => {
+                let source = self.workspace.focused;
+                if !down
+                    || !self
+                        .pane_drop(source, point, true)
+                        .is_some_and(|(pane, _)| self.move_pane(source, pane, dock))
+                {
+                    self.mode = Mode::MovePane { target, dock };
                 }
             }
             Mode::TrafficScope { cursor } => {
