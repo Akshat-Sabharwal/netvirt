@@ -17,6 +17,7 @@ pub(super) struct HitAreas {
     pub theme_swatches: [Rect; theme::SWATCHES.len()],
     pub theme_presets: [Rect; 3],
     pub shortcuts: Rect,
+    pub packets: Rect,
     pub tour_button: Rect,
     pub tour: tour::HitAreas,
     operations: [Rect; Verb::ALL.len()],
@@ -85,6 +86,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let s = app.scope();
     match &app.mode {
         Mode::Normal | Mode::Theme { .. } => {}
+        Mode::Packets => crate::packet_ui::render(f, overlay, &app.packet_browser, &app.packets),
         Mode::PanePicker { pane, item } => pane_picker(f, app, overlay, *pane, *item),
         Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
         Mode::Shortcuts { scroll } => shortcuts(f, app, overlay, *scroll),
@@ -124,7 +126,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                             "Global inventory",
                             "Current scope and descendants",
                             "Selected object",
-                            "Scoped traffic only"
+                            "Scoped counter activity"
                         ][*choice as usize]
                     )),
                     Line::raw("Tab: content   Ctrl-U: clear   Enter: export   Esc: cancel"),
@@ -752,6 +754,9 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         };
         app.hit.pane_count = toolbar_item(f, area, &mut x, label, theme::HEADING);
     }
+    if area.right().saturating_sub(x) >= 9 {
+        app.hit.packets = toolbar_item(f, area, &mut x, " Packets ", theme::HEADING);
+    }
     if area.height > 1 {
         f.render_widget(
             Block::default()
@@ -942,6 +947,7 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             (":", "Open the native command bar"),
             ("j, r", "Toggle JSON or refresh now"),
             ("e", "Export JSON"),
+            ("F6", "Capture and browse packets"),
             ("C", "Config / Theme"),
             ("Esc, q, Ctrl-C", "Close menu or exit"),
         ],

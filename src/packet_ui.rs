@@ -1,0 +1,643 @@
+use crate::{
+    center, export,
+    packet::{Direction, Endpoint, History, Packet},
+    theme, ui,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    layout::Rect,
+    text::Line,
+    widgets::{block::Padding, Clear, Paragraph, Wrap},
+    Frame,
+};
+use serde::Serialize;
+use std::{ffi::CString, path::Path};
+
+#[derive(Default)]
+enum Field {
+    #[default]
+    List,
+    Filter,
+    Path,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Sort {
+    #[default]
+    Newest,
+    Oldest,
+    Sender,
+    Receiver,
+    Protocol,
+}
+
+impl Sort {
+    fn next(self) -> Self {
+        match self {
+            Self::Newest => Self::Oldest,
+            Self::Oldest => Self::Sender,
+            Self::Sender => Self::Receiver,
+            Self::Receiver => Self::Protocol,
+            Self::Protocol => Self::Newest,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Newest",
+            Self::Oldest => "Oldest",
+            Self::Sender => "Sender",
+            Self::Receiver => "Receiver",
+            Self::Protocol => "Protocol",
+        }
+    }
+}
+
+pub(super) struct Browser {
+    filter: String,
+    path: String,
+    field: Field,
+    sort: Sort,
+    row: usize,
+    page: Option<usize>,
+    frozen: Option<u64>,
+    bytes_only: bool,
+    pub(super) message: String,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            filter: String::new(),
+            path: "packets.json".into(),
+            field: Field::List,
+            sort: Sort::Newest,
+            row: 0,
+            page: None,
+            frozen: None,
+            bytes_only: false,
+            message: String::new(),
+        }
+    }
+}
+
+pub(super) enum Request {
+    Stay,
+    Close,
+    Toggle,
+    Saved(String),
+}
+
+#[derive(Default)]
+struct Filter {
+    from: Vec<String>,
+    to: Vec<String>,
+    types: Vec<String>,
+    observed: Vec<String>,
+    direction: Option<Direction>,
+    after: Option<u64>,
+    before: Option<u64>,
+}
+
+impl Filter {
+    fn parse(input: &str) -> Result<Self, String> {
+        let mut filter = Self::default();
+        for term in shell_words::split(input).map_err(|_| "Check filter quoting")? {
+            let (key, value) = term.split_once('=').ok_or("Use field=value filters")?;
+            if value.is_empty() {
+                return Err(format!("Enter a value for {key}"));
+            }
+            match key {
+                "from" => filter.from.push(value.into()),
+                "to" => filter.to.push(value.into()),
+                "type" => filter.types.push(value.into()),
+                "observed" => filter.observed.push(value.into()),
+                "direction" if value.eq_ignore_ascii_case("in") => {
+                    filter.direction = Some(Direction::In)
+                }
+                "direction" if value.eq_ignore_ascii_case("out") => {
+                    filter.direction = Some(Direction::Out)
+                }
+                "direction" => return Err("Use direction=in or direction=out".into()),
+                "after" => filter.after = Some(parse_time(value)?),
+                "before" => filter.before = Some(parse_time(value)?),
+                _ => return Err(format!("Unknown filter: {key}")),
+            }
+        }
+        if matches!((filter.after, filter.before), (Some(after), Some(before)) if after >= before) {
+            return Err("Add an after time earlier than before".into());
+        }
+        Ok(filter)
+    }
+
+    fn matches(&self, packet: &Packet) -> bool {
+        let matches = |terms: &[String],
+                       endpoint: Option<&Endpoint>,
+                       ip: Option<&str>,
+                       mac: Option<&str>,
+                       port: Option<u16>| {
+            terms.iter().all(|term| {
+                endpoint.is_some_and(|endpoint| {
+                    endpoint.namespace.contains(term)
+                        || endpoint.interface.contains(term)
+                        || term.split_once('/').is_some_and(|(ns, link)| {
+                            endpoint.namespace == ns && endpoint.interface == link
+                        })
+                }) || ip.is_some_and(|ip| ip == term)
+                    || mac.is_some_and(|mac| mac.eq_ignore_ascii_case(term))
+                    || term
+                        .parse::<u16>()
+                        .ok()
+                        .is_some_and(|value| Some(value) == port)
+            })
+        };
+        let meta = &packet.metadata;
+        let seconds = u64::from(packet.unix_seconds);
+        self.after.is_none_or(|time| seconds >= time)
+            && self.before.is_none_or(|time| seconds < time)
+            && self
+                .direction
+                .is_none_or(|direction| direction == packet.direction)
+            && self.types.iter().all(|term| {
+                meta.protocol.eq_ignore_ascii_case(term)
+                    || (term.eq_ignore_ascii_case("ipv4") && meta.ethertype == Some(0x0800))
+                    || (term.eq_ignore_ascii_case("ipv6") && meta.ethertype == Some(0x86dd))
+                    || (term.eq_ignore_ascii_case("vlan") && !meta.vlan_ids.is_empty())
+            })
+            && matches(&self.observed, Some(&packet.observed), None, None, None)
+            && matches(
+                &self.from,
+                packet.sending_endpoint.as_ref(),
+                meta.source_ip.as_deref(),
+                meta.source_mac.as_deref(),
+                meta.source_port,
+            )
+            && matches(
+                &self.to,
+                packet.receiving_endpoint.as_ref(),
+                meta.destination_ip.as_deref(),
+                meta.destination_mac.as_deref(),
+                meta.destination_port,
+            )
+    }
+}
+
+fn parse_time(value: &str) -> Result<u64, String> {
+    if let Ok(seconds) = value.parse() {
+        return Ok(seconds);
+    }
+    let error = || format!("Invalid UTC time: {value} (use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ)");
+    let input = CString::new(value).map_err(|_| error())?;
+    let format = if value.len() == 10 {
+        c"%Y-%m-%d"
+    } else {
+        c"%Y-%m-%dT%H:%M:%SZ"
+    };
+    // Both libc calls read this initialized structure and the NUL-terminated input.
+    let mut broken: libc::tm = unsafe { std::mem::zeroed() };
+    let end = unsafe { libc::strptime(input.as_ptr(), format.as_ptr(), &mut broken) };
+    if end.is_null() || unsafe { *end } != 0 {
+        return Err(error());
+    }
+    let time = unsafe { libc::timegm(&mut broken) };
+    let normalized = if value.len() == 10 {
+        format!(
+            "{:04}-{:02}-{:02}",
+            broken.tm_year + 1900,
+            broken.tm_mon + 1,
+            broken.tm_mday
+        )
+    } else {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            broken.tm_year + 1900,
+            broken.tm_mon + 1,
+            broken.tm_mday,
+            broken.tm_hour,
+            broken.tm_min,
+            broken.tm_sec
+        )
+    };
+    if normalized != value {
+        return Err(error());
+    }
+    u64::try_from(time).map_err(|_| error())
+}
+
+fn endpoint_key(endpoint: Option<&Endpoint>) -> (&str, &str) {
+    endpoint.map_or(("", ""), |endpoint| {
+        (&endpoint.namespace, &endpoint.interface)
+    })
+}
+
+fn filtered<'a>(history: &'a History, query: &str, sort: Sort) -> Result<Vec<&'a Packet>, String> {
+    let filter = Filter::parse(query)?;
+    let mut records: Vec<_> = history
+        .packets
+        .iter()
+        .filter(|p| filter.matches(p))
+        .collect();
+    records.sort_by(|a, b| {
+        let primary = match sort {
+            Sort::Sender => endpoint_key(a.sending_endpoint.as_ref())
+                .cmp(&endpoint_key(b.sending_endpoint.as_ref()))
+                .then(a.metadata.source_ip.cmp(&b.metadata.source_ip)),
+            Sort::Receiver => endpoint_key(a.receiving_endpoint.as_ref())
+                .cmp(&endpoint_key(b.receiving_endpoint.as_ref()))
+                .then(a.metadata.destination_ip.cmp(&b.metadata.destination_ip)),
+            Sort::Protocol => a.metadata.protocol.cmp(b.metadata.protocol),
+            _ => std::cmp::Ordering::Equal,
+        };
+        let stamp = |packet: &Packet| (packet.unix_seconds, packet.nanoseconds);
+        primary.then_with(|| {
+            if matches!(sort, Sort::Oldest) {
+                stamp(a).cmp(&stamp(b))
+            } else {
+                stamp(b).cmp(&stamp(a))
+            }
+        })
+    });
+    Ok(records)
+}
+
+#[derive(Serialize)]
+struct Document<'a> {
+    format_version: u8,
+    filter: &'a str,
+    sort: Sort,
+    evicted: u64,
+    queue_dropped: u64,
+    kernel_dropped_reported: u64,
+    packets: Vec<&'a Packet>,
+}
+
+impl Browser {
+    pub fn input(&mut self) -> Option<&mut String> {
+        match self.field {
+            Field::Filter => Some(&mut self.filter),
+            Field::Path => Some(&mut self.path),
+            Field::List => None,
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent, history: &History) -> Request {
+        let editing_filter = matches!(self.field, Field::Filter);
+        if let Some(input) = self.input() {
+            match key.code {
+                KeyCode::Esc => self.field = Field::List,
+                KeyCode::Enter if editing_filter => {
+                    if let Err(error) = Filter::parse(&self.filter) {
+                        self.message = error;
+                    } else {
+                        self.field = Field::List;
+                        self.row = 0;
+                    }
+                }
+                KeyCode::Enter => {
+                    let result = filtered(history, &self.filter, self.sort).and_then(|packets| {
+                        export::save(
+                            Path::new(&self.path),
+                            &Document {
+                                format_version: 1,
+                                filter: &self.filter,
+                                sort: self.sort,
+                                evicted: history.evicted,
+                                queue_dropped: history.queue_dropped(),
+                                kernel_dropped_reported: history.kernel_dropped,
+                                packets,
+                            },
+                        )
+                        .map_err(|error| error.to_string())
+                    });
+                    self.message = match result {
+                        Ok(()) => {
+                            self.field = Field::List;
+                            return Request::Saved(self.path.clone());
+                        }
+                        Err(error) => format!("Export failed: {error}"),
+                    };
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    self.message.clear();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.clear();
+                    self.message.clear();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if input.len() < 4096 {
+                        input.push(c);
+                    }
+                    self.message.clear();
+                }
+                _ => {}
+            }
+            return Request::Stay;
+        }
+
+        match key.code {
+            KeyCode::Esc if self.page.take().is_some() => {}
+            KeyCode::Esc => return Request::Close,
+            KeyCode::F(2) => return Request::Toggle,
+            KeyCode::F(3) => {
+                self.sort = self.sort.next();
+                self.row = 0;
+                self.page = None;
+            }
+            KeyCode::F(4) => {
+                self.field = Field::Path;
+                self.message.clear();
+            }
+            KeyCode::Char('/') => {
+                self.field = Field::Filter;
+                self.page = None;
+                self.message.clear();
+            }
+            KeyCode::Tab if self.page.is_some() => self.bytes_only = !self.bytes_only,
+            KeyCode::Enter => {
+                if self.page.take().is_none() {
+                    if let Ok(records) = filtered(history, &self.filter, self.sort) {
+                        if let Some(packet) =
+                            records.get(self.row.min(records.len().saturating_sub(1)))
+                        {
+                            self.frozen = Some(packet.id);
+                            self.page = Some(0);
+                            self.bytes_only = false;
+                        }
+                    }
+                }
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => {
+                let movement = match key.code {
+                    KeyCode::Up => -1,
+                    KeyCode::Down => 1,
+                    KeyCode::PageUp => -10,
+                    KeyCode::PageDown => 10,
+                    KeyCode::Home => isize::MIN,
+                    _ => isize::MAX,
+                };
+                if let Some(page) = self.page {
+                    let total = self
+                        .detail(history)
+                        .map_or(1, |packet| packet.bytes().len().div_ceil(64).max(1));
+                    self.page = Some(page.saturating_add_signed(movement).min(total - 1));
+                } else {
+                    let count = filtered(history, &self.filter, self.sort)
+                        .map_or(0, |records| records.len());
+                    self.row = self
+                        .row
+                        .min(count.saturating_sub(1))
+                        .saturating_add_signed(movement)
+                        .min(count.saturating_sub(1));
+                }
+            }
+            _ => {}
+        }
+        Request::Stay
+    }
+
+    fn detail<'a>(&self, history: &'a History) -> Option<&'a Packet> {
+        let id = self.frozen?;
+        history.packets.iter().find(|packet| packet.id == id)
+    }
+}
+
+fn display_end(
+    endpoint: Option<&Endpoint>,
+    ip: Option<&str>,
+    mac: Option<&str>,
+    port: Option<u16>,
+) -> String {
+    let name = endpoint.map(|end| format!("{}/{}", end.namespace, end.interface));
+    let address = ip.or(mac).map(|addr| match port {
+        Some(port) if addr.contains(':') => format!("[{addr}]:{port}"),
+        Some(port) => format!("{addr}:{port}"),
+        None => addr.to_string(),
+    });
+    match (name, address) {
+        (Some(name), Some(address)) => format!("{name} ({address})"),
+        (Some(value), None) | (None, Some(value)) => value,
+        (None, None) => "?".into(),
+    }
+}
+
+pub(super) fn summary(packet: &Packet) -> String {
+    let meta = &packet.metadata;
+    let source = display_end(
+        packet.sending_endpoint.as_ref(),
+        meta.source_ip.as_deref(),
+        meta.source_mac.as_deref(),
+        meta.source_port,
+    );
+    let dest = display_end(
+        packet.receiving_endpoint.as_ref(),
+        meta.destination_ip.as_deref(),
+        meta.destination_mac.as_deref(),
+        meta.destination_port,
+    );
+    let direction = match packet.direction {
+        Direction::In => "IN",
+        Direction::Out => "OUT",
+    };
+    format!(
+        "{direction} {} {} B  {source} → {dest}",
+        meta.protocol, packet.original_length
+    )
+}
+
+fn tail(input: &str, width: u16) -> String {
+    let mut chars: Vec<_> = input.chars().rev().take(usize::from(width)).collect();
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+pub(super) fn render(frame: &mut Frame, area: Rect, browser: &Browser, history: &History) {
+    let rect = center(area, 118, area.height.saturating_sub(2));
+    frame.render_widget(Clear, rect);
+    let block =
+        ui::panel(" Packets ", true).padding(Padding::horizontal(ui::dialog_inset(rect.width)));
+    let body = block.inner(rect);
+    frame.render_widget(block, rect);
+    if body.height < 6 {
+        return;
+    }
+    let row = |offset| Rect::new(body.x, body.y + offset, body.width, 1);
+    let status = history.active().map_or_else(
+        || "Capture stopped".into(),
+        |source| format!("Capturing {}/{}", source.namespace, source.interface),
+    );
+    frame.render_widget(
+        Line::styled(
+            format!(
+                "{status} · {} retained · {} skipped",
+                history.packets.len(),
+                history.evicted + history.kernel_dropped + history.queue_dropped()
+            ),
+            theme::HEADING,
+        ),
+        row(0),
+    );
+    let sort = browser.sort.label();
+    frame.render_widget(
+        Line::raw(format!(
+            "F2 Capture   F3 Sort: {sort}   / Filter   F4 Export   Enter Detail   Esc Back"
+        )),
+        row(1),
+    );
+    let (field, input, editing) = match browser.field {
+        Field::Path => ("Save", &browser.path, true),
+        Field::Filter => ("Filter", &browser.filter, true),
+        Field::List => ("Filter", &browser.filter, false),
+    };
+    let cursor = if editing { "▏" } else { "" };
+    frame.render_widget(
+        Line::raw(format!(
+            "{field}: {}{cursor}",
+            tail(input, body.width.saturating_sub(9))
+        )),
+        row(2),
+    );
+    let error = !browser.message.is_empty();
+    let footer = if error {
+        browser.message.as_str()
+    } else if !history.notice.is_empty() {
+        &history.notice
+    } else if matches!(browser.field, Field::Path) {
+        "Enter saves matching records · Ctrl-U clears the path"
+    } else {
+        "from=  to=  type=  direction=  observed=  after=  before=  (UTC)"
+    };
+    frame.render_widget(
+        Line::styled(
+            footer,
+            if error {
+                ratatui::style::Style::default().fg(theme::ERROR)
+            } else {
+                theme::MUTED
+            },
+        ),
+        row(body.height - 1),
+    );
+    let results = Rect::new(body.x, body.y + 4, body.width, body.height - 5);
+    if let Some(page) = browser.page {
+        let mut lines = Vec::new();
+        if let Some(packet) = browser.detail(history) {
+            lines.push(Line::styled(packet.timestamp_utc.as_str(), theme::HEADING));
+            if !browser.bytes_only {
+                lines.push(Line::raw(summary(packet)));
+                lines.push(Line::raw(format!(
+                    "Link type {} · captured {}/{} bytes",
+                    packet.link_type, packet.captured_length, packet.original_length
+                )));
+                let meta = &packet.metadata;
+                if let (Some(source), Some(destination)) = (&meta.source_mac, &meta.destination_mac)
+                {
+                    lines.push(Line::raw(format!("MAC {source} → {destination}")));
+                }
+                if let Some(ttl) = meta.hop_limit {
+                    lines.push(Line::raw(format!(
+                        "TTL/hop limit {ttl} · VLAN tags {:?}",
+                        meta.vlan_ids
+                    )));
+                }
+                if let (Some(flags), Some(seq), Some(ack)) =
+                    (meta.tcp_flags, meta.tcp_sequence, meta.tcp_acknowledgment)
+                {
+                    lines.push(Line::raw(format!(
+                        "TCP flags {flags:#05x} · seq {seq} · ack {ack}"
+                    )));
+                } else if let (Some(kind), Some(code)) = (meta.icmp_type, meta.icmp_code) {
+                    lines.push(Line::raw(format!("ICMP type {kind} · code {code}")));
+                } else if let Some(length) = meta.udp_length {
+                    lines.push(Line::raw(format!("UDP length {length}")));
+                } else if let Some(operation) = meta.arp_operation {
+                    lines.push(Line::raw(format!("ARP operation {operation}")));
+                }
+            }
+            let start = page * 64;
+            lines.push(Line::styled(
+                format!("Bytes at offset {start}  ·  ↑/↓ page  ·  Tab toggles headers"),
+                theme::MUTED,
+            ));
+            for (index, chunk) in packet
+                .bytes()
+                .get(start..)
+                .unwrap_or_default()
+                .chunks(16)
+                .take(4)
+                .enumerate()
+            {
+                lines.push(Line::raw(format!(
+                    "{:06x}  {}",
+                    start + index * 16,
+                    chunk
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )));
+            }
+        } else {
+            lines.push(Line::raw("This packet is no longer retained."));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), results);
+        return;
+    }
+
+    match filtered(history, &browser.filter, browser.sort) {
+        Ok(records) if records.is_empty() => frame.render_widget(
+            Line::raw("No matching packets. Select an interface or connection and press F2."),
+            results,
+        ),
+        Ok(records) => {
+            let selected = browser.row.min(records.len() - 1);
+            let first = selected.saturating_sub(usize::from(results.height.saturating_sub(1)));
+            for (index, packet) in records
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(usize::from(results.height))
+            {
+                let time = &packet.timestamp_utc;
+                let line = format!("{}  {}", &time[..23], summary(packet));
+                frame.render_widget(
+                    Line::styled(
+                        line,
+                        if index == selected {
+                            theme::SELECTED
+                        } else {
+                            Default::default()
+                        },
+                    ),
+                    row(4 + (index - first) as u16),
+                );
+            }
+        }
+        Err(error) => frame.render_widget(Line::raw(error), results),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_validate_utc_dates_and_require_known_fields() {
+        assert_eq!(parse_time("2023-11-14T22:13:20Z"), Ok(1_700_000_000));
+        assert_eq!(parse_time("2024-02-29"), Ok(1_709_164_800));
+        assert!(parse_time("2023-02-29").is_err());
+        assert!(parse_time("2025-06-01T02:00:00+02:00").is_err());
+        assert!(
+            Filter::parse("from='lab blue/eth0' to=192.0.2.1 type=ICMP after=2023-11-14").is_ok()
+        );
+        assert!(Filter::parse("after=2023-11-14 before=2023-11-13").is_err());
+        assert!(Filter::parse("destination=192.0.2.1").is_err());
+    }
+}

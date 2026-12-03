@@ -6,6 +6,8 @@ mod export;
 mod inspector;
 mod model;
 mod namespaces;
+mod packet;
+mod packet_ui;
 mod privilege;
 mod routing;
 mod system;
@@ -110,6 +112,7 @@ impl Worker {
 
 enum Mode {
     Normal,
+    Packets,
     Theme { role: usize, channel: usize },
     PanePicker { pane: usize, item: usize },
     NamespacePicker { topology: bool },
@@ -155,6 +158,8 @@ struct App {
     folders: namespaces::Folders,
     canvas_focus: CanvasFocus,
     traffic: traffic::Traffic,
+    packets: packet::History,
+    packet_browser: packet_ui::Browser,
     camera: Option<diagram::Camera>,
     canvas_drag: Option<CanvasDrag>,
     reveal_diagram: bool,
@@ -222,6 +227,8 @@ impl App {
             folders,
             canvas_focus: CanvasFocus::default(),
             traffic: traffic::Traffic::default(),
+            packets: packet::History::default(),
+            packet_browser: packet_ui::Browser::default(),
             camera: None,
             canvas_drag: None,
             reveal_diagram: true,
@@ -320,6 +327,7 @@ impl App {
     }
 
     fn poll(&mut self) {
+        self.packets.poll();
         if self
             .toast
             .as_ref()
@@ -400,6 +408,7 @@ impl App {
 
         self.traffic
             .update(&self.snapshot, &snapshot, Instant::now());
+        self.packets.update_inventory(&snapshot.scopes);
         self.snapshot = snapshot;
         if let Err(error) = self.folders.refresh() {
             self.status = format!("Could not load namespace groups: {error}");
@@ -1005,6 +1014,7 @@ impl App {
         }
         match mode {
             Mode::Normal => match k.code {
+                KeyCode::F(6) => self.mode = Mode::Packets,
                 KeyCode::Char('q') => return true,
                 KeyCode::Char('r') => self.refresh(true),
                 KeyCode::Char('n') => self.open_picker(false),
@@ -1119,6 +1129,15 @@ impl App {
                 KeyCode::Enter if self.workspace.focused_view() != View::Inspector => self.follow(),
                 _ => {}
             },
+            Mode::Packets => {
+                match self.packet_browser.key(k, &self.packets) {
+                    packet_ui::Request::Close => return false,
+                    packet_ui::Request::Toggle => self.toggle_packet_capture(),
+                    packet_ui::Request::Saved(path) => self.toast(format!("Exported to {path}")),
+                    packet_ui::Request::Stay => {}
+                }
+                self.mode = Mode::Packets;
+            }
             Mode::Theme {
                 mut role,
                 mut channel,
@@ -1373,9 +1392,71 @@ impl App {
         self.mode = Mode::Command(text);
     }
 
+    fn selected_packet_source(&self) -> Option<packet::Source> {
+        if self.canvas_deselected {
+            return None;
+        }
+        let (scope, interface) = match &self.selected {
+            Node::Link(name) => (self.scope(), name),
+            Node::Connection(edge) => (
+                self.snapshot
+                    .scopes
+                    .iter()
+                    .find(|scope| scope.name == edge.a_scope)?,
+                &edge.a,
+            ),
+            _ => return None,
+        };
+        if !scope.available {
+            return None;
+        }
+        let link = scope.links.iter().find(|link| link.name == *interface)?;
+        let peer = self
+            .snapshot
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "veth")
+            .find_map(|edge| {
+                let (namespace, interface) = if edge.a_scope == scope.name && edge.a == *interface {
+                    (&edge.b_scope, &edge.b)
+                } else if edge.b_scope == scope.name && edge.b == *interface {
+                    (&edge.a_scope, &edge.a)
+                } else {
+                    return None;
+                };
+                Some(packet::Endpoint {
+                    namespace: namespace.clone(),
+                    interface: interface.clone(),
+                })
+            });
+        Some(packet::Source::new(scope, link, peer))
+    }
+
+    fn toggle_packet_capture(&mut self) {
+        self.packet_browser.message.clear();
+        if self.packets.active().is_some() {
+            self.packets.stop();
+        } else if self.demo {
+            self.packet_browser.message = "Packet capture is unavailable in demo mode".into();
+        } else if let Some(source) = self.selected_packet_source() {
+            if let Err(error) = self.packets.start(source) {
+                self.packet_browser.message = format!("Could not start capture: {error}");
+            }
+        } else {
+            self.packet_browser.message =
+                "Select an interface or connection on the canvas first".into();
+        }
+    }
+
     fn paste(&mut self, text: &str) {
         let input = match &mut self.mode {
             Mode::Command(command) => command,
+            Mode::Packets => {
+                let Some(input) = self.packet_browser.input() else {
+                    return;
+                };
+                input
+            }
             Mode::Actions(wizard) => {
                 let Some(input) = wizard.text_input() else {
                     return;
@@ -1436,7 +1517,9 @@ impl App {
         }
         match mode {
             Mode::Normal => {
-                if down && self.hit.config.contains(point) {
+                if down && self.hit.packets.contains(point) {
+                    self.mode = Mode::Packets;
+                } else if down && self.hit.config.contains(point) {
                     self.mode = Mode::Theme {
                         role: 0,
                         channel: 0,
@@ -1490,6 +1573,20 @@ impl App {
                 {
                     self.mouse_pane(pane, point, m, down, wheel);
                 }
+            }
+            Mode::Packets => {
+                if wheel != 0 {
+                    let code = if wheel < 0 {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    self.packet_browser.key(
+                        event::KeyEvent::new(code, KeyModifiers::NONE),
+                        &self.packets,
+                    );
+                }
+                self.mode = Mode::Packets;
             }
             Mode::Theme { mut role, channel } => {
                 if down {
@@ -1834,6 +1931,7 @@ fn main() -> io::Result<()> {
         app.rebuild_diagram();
     }
     let result = terminal_loop(&mut app);
+    app.packets.stop();
     app.worker.finish();
     result
 }

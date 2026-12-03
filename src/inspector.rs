@@ -62,6 +62,12 @@ pub(super) fn describe(app: &App) -> Description {
                     property(b, format!("{} / {}", edge.b_scope, edge.b)),
                 ]);
             }
+            captured_packets(&mut lines, app, |endpoint| {
+                (endpoint.namespace == edge.a_scope && endpoint.interface == edge.a)
+                    || (edge.kind == "veth"
+                        && endpoint.namespace == edge.b_scope
+                        && endpoint.interface == edge.b)
+            });
             activity(&mut lines, app, |candidate| candidate == edge);
             lines
         }
@@ -188,6 +194,9 @@ fn link_details(
         lines.extend(json_lines(&link.raw));
         return lines;
     }
+    captured_packets(&mut lines, app, |endpoint| {
+        endpoint.namespace == scope.name && endpoint.interface == link.name
+    });
     activity(&mut lines, app, |edge| {
         (edge.a_scope == scope.name && edge.a == link.name)
             || (edge.b_scope == scope.name && edge.b == link.name)
@@ -275,6 +284,37 @@ fn link_details(
         }
     }
     lines
+}
+
+fn captured_packets(
+    lines: &mut Vec<Line<'static>>,
+    app: &App,
+    matches: impl Fn(&crate::packet::Endpoint) -> bool,
+) {
+    let recent: Vec<_> = app
+        .packets
+        .packets
+        .iter()
+        .rev()
+        .filter(|packet| matches(&packet.observed))
+        .take(3)
+        .collect();
+    if recent.is_empty() && !app.packets.active().is_some_and(matches) {
+        lines.push(Line::styled(
+            "F6 opens packet capture and history",
+            theme::MUTED,
+        ));
+        return;
+    }
+    section(lines, "Captured packets · F6 for details");
+    if recent.is_empty() {
+        lines.push(Line::raw("Waiting for packets"));
+    }
+    lines.extend(
+        recent
+            .into_iter()
+            .map(|packet| Line::raw(crate::packet_ui::summary(packet))),
+    );
 }
 
 fn activity(

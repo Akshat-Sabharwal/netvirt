@@ -4,7 +4,7 @@ A Linux terminal workspace for inspecting and building virtual networks with nat
 
 ## Run
 
-The app requires a recent stable Rust toolchain and Linux `iproute2` for `ip`. The Ping action uses the system's `ping` executable.
+The app requires a recent stable Rust toolchain and Linux `iproute2` for `ip`. The Ping action uses the system's `ping` executable. Packet capture uses `tcpdump`.
 
 ```sh
 cargo build --release --locked
@@ -31,9 +31,9 @@ Use **Create → Namespace → Create namespace group** to create an empty direc
 
 Click a route marked `↗` in Inspector to open its details and reveal it in Network Explorer. Topology highlights the route's output interfaces and their connections. Moving dots on connections indicate activity inferred from sampled interface counters. Veth activity uses both endpoints, and bridge or VLAN activity uses the attached port or VLAN device.
 
-Inspector shows recent directional packet counts and an idle state for selected interfaces and connections. Counts are inferred from sampled interface counters, not packet captures; the bounded history records observed nonzero deltas.
+Inspector shows recent directional packet counts inferred from interface counters. It also shows individual captured packets when you start a capture for the selected link.
 
-Press `e` or click **Export** to save JSON. The default path is `network-export.json`; edit it (or press `Ctrl-U` to clear it), press `Tab` to choose global inventory, the current topology scope, the selected object, or scoped traffic only, and press `Enter` to write. Scoped exports include the selected namespace or group and descendants; in All namespaces view they use the active namespace. Traffic includes connections with at least one endpoint in scope. Files are created with restricted permissions and existing paths are never overwritten.
+Press `e` or click **Export** to save JSON. The default path is `network-export.json`. Edit it (or press `Ctrl-U` to clear it), press `Tab` to choose global inventory, the current topology scope, the selected object, or scoped counter activity, and press `Enter` to write. Scoped exports include the selected namespace or group and descendants. In All namespaces view they use the active namespace. Counter activity includes connections with at least one endpoint in scope. Files are created with restricted permissions and existing paths are never overwritten.
 
 **Network Explorer** is the expandable list of interfaces, routes, and policy rules for the active namespace. Use `←` and `→` to collapse or expand a section and `Enter` to follow a peer or route to its interface. Press `j` to toggle raw JSON in Inspector. Interface state is green for `UP`, red for `DOWN`, and neutral when undetermined. IP addresses and prefixes are cyan, gateways (`via`) are magenta, and interface fields such as `dev` are blue.
 
@@ -50,6 +50,16 @@ With a topology scope selected, namespace choices stay inside that scope. Select
 Use **Create** for namespaces, bridges, veth pairs, dummy links, and VLAN interfaces. Use **Set** for link state, aliases, MTU, renaming, bridge spanning tree, route replacement, or IP forwarding. **Connect** attaches interfaces to bridges or moves them across namespaces. **Inspect** includes ping, route lookup, neighbor caches, link counters, and the nftables ruleset.
 
 `:` opens the native command bar. It parses quoted arguments and passes them directly to `ip`, `bridge`, `tc`, `nft`, `ping`, `ping6`, or `sysctl`. Commands use the selected namespace by default. Explicit `ip -n NAME` overrides that scope, and registry commands such as `ip netns add` operate globally. The command preview shows the resolved namespace before you press `Enter`. Use Ping to measure reachability and Route lookup to see the kernel's routing decision. For a router namespace, the scoped command `sysctl -w net.ipv4.ip_forward=1` enables IPv4 forwarding.
+
+## Packet capture and history
+
+Select an interface or connection, then open **Packets** with `F6`. Press `F2` to start or stop capture on that interface. Closing the browser leaves an active capture running. The app retains up to 10,000 packets or 16 MiB of captured frame data in memory for the session and shows how many records it skipped or evicted.
+
+- Use `↑` and `↓` to select records and `Enter` for details. The detail view includes decoded headers and captured bytes. Use `↑` and `↓` to page through the bytes and `Tab` to toggle the headers.
+- Press `/` to edit the filter, then `Enter` to return to the list. Example: `type=TCP from=lab.blue/eth0 to=192.0.2.2 after=2026-12-03 before=2026-12-04`. Sender and receiver filters also match IPs, MAC addresses, and ports. Use `direction=in` or `direction=out` to match the capture direction and `observed=` to select the capture interface. Dates and ISO timestamps such as `2026-12-03T08:00:00Z` use UTC. `after` includes the given time, while `before` excludes it.
+- Use `F3` to cycle through newest, oldest, sender, receiver, and protocol. Press `F4` to save the filtered and sorted records as JSON. Edit the destination and press `Enter`. Each record includes UTC time, capture point, direction, lengths, decoded metadata where available, and the captured frame as `frame_hex`.
+
+Packets are observations at one Linux capture point. For veth pairs, the opposite endpoint is labeled from the known topology. Kernel drops, capture queue drops, and history eviction can leave gaps. Captured frame bytes can contain sensitive data.
 
 ## Example lab
 
@@ -69,7 +79,7 @@ For live kernel and terminal coverage, build a test image and run the Docker har
 ```sh
 docker build -t vis-virt-net-test - <<'DOCKER'
 FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends iproute2 iputils-ping
+RUN apt-get update && apt-get install -y --no-install-recommends iproute2 iputils-ping tcpdump
 DOCKER
 cargo build --locked
 python3 tests/live_linux.py

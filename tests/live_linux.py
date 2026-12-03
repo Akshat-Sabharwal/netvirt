@@ -217,6 +217,36 @@ def workspace(container):
             terminal.expect("Topology ▾", "─ veth", "┄ bridge", "Inspector ▾")
             terminal.click("[● b0")
             terminal.expect("Addresses", "192.0.2.2/24", "fd00::2/64")
+            if host("sh", "-c", "command -v tcpdump || true").strip():
+                terminal.keys("F6", "F2")
+                terminal.expect("Capturing beta/b0")
+                sleep(0.4)
+                ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
+                terminal.expect("OUT ICMP", "IN ICMP")
+                terminal.keys("F2", "/", "C-u")
+                terminal.text("from=beta/b0 to=alpha/a0 type=ICMP direction=out after=2020-01-01 before=2099-01-01")
+                terminal.keys("Enter", "F3")
+                terminal.expect("Sort: Oldest", "OUT ICMP", absent=("IN ICMP",))
+                terminal.keys("Enter")
+                terminal.expect("Link type 1", "Bytes at offset 0")
+                terminal.keys("Enter", "F4", "C-u")
+                packets_path = "/tmp/vis-virt-net-packets.json"
+                terminal.text(packets_path)
+                terminal.keys("Enter")
+                terminal.expect(f"Exported to {packets_path}")
+                document = json.loads(host("cat", packets_path))
+                records = document["packets"]
+                assert document["sort"] == "oldest" and len(records) == 3
+                assert [p["timestamp_utc"] for p in records] == sorted(p["timestamp_utc"] for p in records)
+                for packet in records:
+                    assert packet["direction"] == "out" and packet["metadata"]["icmp_type"] == 8
+                    assert packet["sending_endpoint"] == {"namespace": "beta", "interface": "b0"}
+                    assert packet["receiving_endpoint"] == {"namespace": "alpha", "interface": "a0"}
+                    assert packet["metadata"]["destination_ip"] == "192.0.2.1"
+                    assert len(bytes.fromhex(packet["frame_hex"])) == packet["original_length"]
+                terminal.escape()
+                terminal.expect("Captured packets", "OUT ICMP")
+                print("PASS real veth capture in both directions, Inspector, filters, sort, and exact frame JSON")
             ip("-n", "beta", "address", "add", "192.0.2.43/32", "dev", "b0")
             terminal.expect("192.0.2.43/32")
             ip("-n", "beta", "address", "delete", "192.0.2.43/32", "dev", "b0")
