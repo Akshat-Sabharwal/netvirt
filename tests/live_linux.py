@@ -166,7 +166,7 @@ def workspace(container):
             field("alpha")
             submit("ip netns add alpha", "Command failed", "Namespace  alpha  (")
             terminal.keys("4")
-            terminal.expect("Command output", "File exists")
+            terminal.expect("Command output", "Cannot create namespace file", "exists")
             native("ip netns add beta", "ip netns add beta", "Namespace  beta  (", "Command finished")
             print("PASS error output and native command navigation")
 
@@ -331,12 +331,15 @@ def workspace(container):
             terminal.expect("•", timeout=4)
             print("PASS dotted namespace grouping and counter-driven link motion during traffic")
 
-            terminal.keys("P")
+            terminal.keys("P", "Enter")
             terminal.expect("Network Explorer ▾", "Topology ▾", "Inspector ▾")
             terminal.keys("2")
             terminal.click("↗ IPv4  192.0.2.0/24")
-            terminal.expect("Route 192.0.2.0/24", "Interface    b0", "Network Explorer ▾")
-            terminal.keys("Tab", "X")
+            terminal.expect("beta · route", "192.0.2.0/24", "Interface    b0", "Network Explorer ▾")
+            explorer_column, explorer_row = terminal.location("Network Explorer ▾")
+            title_row = terminal.screen().splitlines()[explorer_row - 1]
+            close_column = title_row.index("×", explorer_column - 1) + 1
+            terminal.text(f"\x1b[<0;{close_column};{explorer_row}M\x1b[<0;{close_column};{explorer_row}m")
             terminal.expect("Topology ▾", "Inspector ▾", absent=("Network Explorer ▾",))
             terminal.keys("1")
             print("PASS third pane and shared route selection")
@@ -470,6 +473,21 @@ def workspace(container):
             print("PASS live refresh during a running command and clean Ctrl-C shutdown")
         finally:
             terminal.close()
+
+        saved = json.loads(host("cat", "/var/lib/vis-virt-net/layout.json"))
+        assert set(saved["views"]) == {"explorer", "inspector"}
+        restored = Terminal(Path(folder) / "restore.sock", ["docker", "exec", "-it", container, "/vis-virt-net", "--no-journal"])
+        try:
+            restored.expect("Network Explorer ▾", "Inspector ▾", absent=("Topology ▾",))
+            restored.tmux("resize-window", "-t", "test", "-x", "34", "-y", "16")
+            restored.expect("Small terminal", "Network Explorer")
+            restored.keys("Tab")
+            restored.expect("Inspector ▾", absent=("Network Explorer ▾",))
+            restored.tmux("resize-window", "-t", "test", "-x", "160", "-y", "36")
+            restored.expect("Network Explorer ▾", "Inspector ▾", absent=("Small terminal",))
+            print("PASS saved layout restores after restart and survives a narrow terminal")
+        finally:
+            restored.close()
 
 
 def main():

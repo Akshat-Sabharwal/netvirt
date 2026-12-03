@@ -1,6 +1,17 @@
 use ratatui::layout::{Position, Rect};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const SCALE: u32 = 10_000;
+const PATH: &str = "/var/lib/vis-virt-net/layout.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum View {
     Topology,
     Inspector,
@@ -24,31 +35,50 @@ impl View {
             Self::Traffic => "Traffic",
         }
     }
+
+    fn minimum(self) -> Size {
+        match self {
+            Self::Topology => Size(30, 8),
+            Self::Inspector => Size(24, 7),
+            Self::Explorer => Size(26, 7),
+            Self::Traffic => Size(32, 10),
+        }
+    }
+
+    fn preferred(self) -> Size {
+        match self {
+            Self::Topology => Size(54, 18),
+            Self::Inspector => Size(42, 13),
+            Self::Explorer => Size(38, 14),
+            Self::Traffic => Size(50, 17),
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-enum Axis {
-    Auto,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Axis {
     Columns,
     Rows,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Preset {
-    Default,
+    Grid,
     Columns,
     Rows,
-    Grid,
+    Reset,
 }
 
 impl Preset {
-    pub const ALL: [Self; 4] = [Self::Default, Self::Columns, Self::Rows, Self::Grid];
+    pub const ALL: [Self; 4] = [Self::Grid, Self::Columns, Self::Rows, Self::Reset];
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "Default · Topology and Inspector",
+            Self::Grid => "Grid",
             Self::Columns => "Side by side",
             Self::Rows => "Stacked",
-            Self::Grid => "Grid",
+            Self::Reset => "Reset to Topology and Inspector",
         }
     }
 }
@@ -64,82 +94,59 @@ pub(super) enum Dock {
 
 impl Dock {
     pub fn at(bounds: Rect, point: Position) -> Self {
-        let edge = |offset: u16, span: u16| {
-            let margin = (span / 4).max(1).min(span);
-            if offset < margin {
-                -1
-            } else if offset >= span - margin {
-                1
-            } else {
-                0
-            }
-        };
-        match edge(point.y.saturating_sub(bounds.y), bounds.height) {
-            -1 => Self::Above,
-            1 => Self::Below,
-            _ => match edge(point.x.saturating_sub(bounds.x), bounds.width) {
-                -1 => Self::Left,
-                1 => Self::Right,
-                _ => Self::Swap,
-            },
+        let fraction = |offset: u16, span: u16| u32::from(offset) * 100 / u32::from(span.max(1));
+        let x = fraction(point.x.saturating_sub(bounds.x), bounds.width);
+        let y = fraction(point.y.saturating_sub(bounds.y), bounds.height);
+        let edges = [
+            (x, Self::Left),
+            (100 - x.min(100), Self::Right),
+            (y, Self::Above),
+            (100 - y.min(100), Self::Below),
+        ];
+        let (distance, side) = edges
+            .into_iter()
+            .min_by_key(|(distance, _)| *distance)
+            .unwrap();
+        if distance < 25 {
+            side
+        } else {
+            Self::Swap
         }
     }
 
-    pub fn preview(self, bounds: Rect) -> (Rect, &'static str) {
-        let mut region = bounds;
-        let label = match self {
-            Self::Left => {
-                region.width = bounds.width.div_ceil(2);
-                "Dock left"
-            }
-            Self::Right => {
-                region.width = bounds.width.div_ceil(2);
-                region.x = bounds.right() - region.width;
-                "Dock right"
-            }
-            Self::Above => {
-                region.height = bounds.height.div_ceil(2);
-                "Dock above"
-            }
-            Self::Below => {
-                region.height = bounds.height.div_ceil(2);
-                region.y = bounds.bottom() - region.height;
-                "Dock below"
-            }
-            Self::Swap => "Swap panes",
-        };
-        (region, label)
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum ResizeMode {
-    #[default]
-    Reflow,
-    Independent,
-}
-
-impl ResizeMode {
-    pub fn other(self) -> Self {
-        match self {
-            Self::Reflow => Self::Independent,
-            Self::Independent => Self::Reflow,
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Reflow => "Reflow neighbors",
-            Self::Independent => "This pane only",
+            Self::Left => "Dock left",
+            Self::Right => "Dock right",
+            Self::Above => "Dock above",
+            Self::Below => "Dock below",
+            Self::Swap => "Swap panes",
         }
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+struct Size(u16, u16);
+impl Size {
+    fn fits(self, area: Rect) -> bool {
+        area.width >= self.0 && area.height >= self.1
+    }
+
+    fn along(self, axis: Axis) -> u16 {
+        match axis {
+            Axis::Columns => self.0,
+            Axis::Rows => self.1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Tile {
     Pane(usize),
     Split {
         axis: Axis,
-        ratio: Option<u16>,
+        ratio: u16,
         first: Box<Tile>,
         second: Box<Tile>,
     },
@@ -149,34 +156,25 @@ impl Tile {
     fn split(axis: Axis, first: Self, second: Self) -> Self {
         Self::Split {
             axis,
-            ratio: None,
+            ratio: (SCALE / 2) as u16,
             first: Box::new(first),
             second: Box::new(second),
         }
     }
 
-    fn contains(&self, pane: usize) -> bool {
-        match self {
-            Self::Pane(id) => *id == pane,
-            Self::Split { first, second, .. } => first.contains(pane) || second.contains(pane),
-        }
-    }
-
-    fn pane_mut(&mut self, pane: usize) -> Option<&mut Self> {
+    fn find_mut(&mut self, pane: usize) -> Option<&mut Self> {
         match self {
             Self::Pane(id) if *id == pane => Some(self),
             Self::Pane(_) => None,
             Self::Split { first, second, .. } => {
-                first.pane_mut(pane).or_else(|| second.pane_mut(pane))
+                first.find_mut(pane).or_else(|| second.find_mut(pane))
             }
         }
     }
 
     fn remove(self, pane: usize) -> Option<Self> {
         match self {
-            Self::Pane(id) => {
-                (id != pane).then_some(Self::Pane(if id > pane { id - 1 } else { id }))
-            }
+            Self::Pane(id) => (id != pane).then_some(Self::Pane(id - usize::from(id > pane))),
             Self::Split {
                 axis,
                 ratio,
@@ -204,25 +202,36 @@ impl Tile {
         }
     }
 
-    fn weight(&self, views: &[View]) -> u16 {
+    fn contains(&self, pane: usize) -> bool {
+        let mut found = false;
+        self.visit(&mut |id| found |= id == pane);
+        found
+    }
+
+    fn minimum(&self, views: &[View]) -> Size {
         match self {
-            Self::Pane(id) => {
-                if views[*id] == View::Topology {
-                    15
-                } else {
-                    10
+            Self::Pane(id) => views[*id].minimum(),
+            Self::Split {
+                axis,
+                first,
+                second,
+                ..
+            } => {
+                let (Size(w1, h1), Size(w2, h2)) = (first.minimum(views), second.minimum(views));
+                match axis {
+                    Axis::Columns => Size(w1 + 1 + w2, h1.max(h2)),
+                    Axis::Rows => Size(w1.max(w2), h1 + 1 + h2),
                 }
             }
-            Self::Split { first, second, .. } => first.weight(views) + second.weight(views),
         }
     }
 
-    fn at(&self, path: &[bool]) -> Option<&Self> {
+    fn at(&self, path: &[bool]) -> &Self {
         let Some((side, tail)) = path.split_first() else {
-            return Some(self);
+            return self;
         };
         let Self::Split { first, second, .. } = self else {
-            return None;
+            unreachable!("path points to a split")
         };
         if *side {
             second.at(tail)
@@ -231,27 +240,118 @@ impl Tile {
         }
     }
 
-    fn split_mut(&mut self, path: &[bool]) -> Option<(&mut Axis, &mut Option<u16>)> {
+    fn resize(&mut self, path: &[bool], next: u16) {
         let Self::Split {
-            axis,
             ratio,
             first,
             second,
             ..
         } = self
         else {
-            return None;
+            unreachable!("path points to a split")
         };
         match path.split_first() {
-            None => Some((axis, ratio)),
-            Some((side, tail)) => {
-                if *side {
-                    second.split_mut(tail)
-                } else {
-                    first.split_mut(tail)
-                }
-            }
+            None => *ratio = next,
+            Some((true, tail)) => second.resize(tail, next),
+            Some((false, tail)) => first.resize(tail, next),
         }
+    }
+
+    fn valid_ratios(&self) -> bool {
+        match self {
+            Self::Pane(_) => true,
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => u32::from(*ratio) <= SCALE && first.valid_ratios() && second.valid_ratios(),
+        }
+    }
+}
+
+fn arrange(panes: &[usize], axis: Axis) -> Tile {
+    match panes {
+        [pane] => Tile::Pane(*pane),
+        _ => {
+            let count = panes.len().div_ceil(2);
+            let (first, second) = panes.split_at(count);
+            let mut result = Tile::split(axis, arrange(first, axis), arrange(second, axis));
+            result.resize(&[], (SCALE * count as u32 / panes.len() as u32) as u16);
+            result
+        }
+    }
+}
+
+fn grid(panes: &[usize]) -> Tile {
+    if panes.len() <= 2 {
+        return arrange(panes, Axis::Columns);
+    }
+    let (left, right) = panes.split_at(panes.len() / 2);
+    Tile::split(
+        Axis::Columns,
+        arrange(left, Axis::Rows),
+        arrange(right, Axis::Rows),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SavedLayout {
+    version: u8,
+    views: Vec<View>,
+    tree: Tile,
+}
+
+impl SavedLayout {
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        File::open(path)?.take(16_385).read_to_end(&mut bytes)?;
+        let layout: Self = serde_json::from_slice(&bytes)?;
+        let mut ids = Vec::new();
+        layout.tree.visit(&mut |id| ids.push(id));
+        ids.sort_unstable();
+        let valid = bytes.len() <= 16_384
+            && layout.version == 1
+            && (1..=View::ALL.len()).contains(&layout.views.len())
+            && (0..layout.views.len()).eq(ids)
+            && layout
+                .views
+                .iter()
+                .enumerate()
+                .all(|(i, view)| !layout.views[..i].contains(view))
+            && layout.tree.valid_ratios();
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid workspace layout",
+            ));
+        }
+        Ok(layout)
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir_all(parent)?;
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(format!(".{}.tmp", std::process::id()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let result = (|| {
+            serde_json::to_writer_pretty(&mut file, self)?;
+            file.write_all(b"\n")?;
+            fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        self.write(Path::new(PATH))
     }
 }
 
@@ -260,68 +360,106 @@ pub(super) struct Workspace {
     pub views: Vec<View>,
     pub focused: usize,
     pub dragging: Option<usize>,
-    pub resize_mode: ResizeMode,
-    widths: [Option<u16>; 4],
+    pub zoomed: bool,
     tree: Tile,
+    compact: Option<(Presentation, Tile)>,
 }
 
 impl Default for Workspace {
     fn default() -> Self {
+        let mut tree = Tile::split(Axis::Columns, Tile::Pane(0), Tile::Pane(1));
+        tree.resize(&[], 5700);
         Self {
             views: vec![View::Topology, View::Inspector],
             focused: 0,
             dragging: None,
-            resize_mode: ResizeMode::default(),
-            widths: [None; 4],
-            tree: Tile::split(Axis::Auto, Tile::Pane(0), Tile::Pane(1)),
+            zoomed: false,
+            tree,
+            compact: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Presentation {
+    Planned,
+    CompactGrid,
+    CompactStack,
+    CompactColumns,
+    Focus,
+    Zoom,
+}
+
+impl Presentation {
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Planned => None,
+            Self::Zoom => Some("Pane maximized · Z restore · Tab switch"),
+            Self::Focus => Some("Small terminal · Tab switch panes"),
+            _ => Some("Compact layout · saved layout restores with space"),
         }
     }
 }
 
 pub(super) struct Split {
     pub panes: Vec<Rect>,
-    slots: Vec<Rect>,
     pub dividers: Vec<Rect>,
     pub stacked: Vec<bool>,
-    bounds: Vec<Rect>,
-    paths: Vec<Vec<bool>>,
+    pub presentation: Presentation,
+    geometry: Vec<Divider>,
+    tree: Tile,
+}
+
+struct Divider {
+    bounds: Rect,
+    path: Vec<bool>,
+    axis: Axis,
+    minimum: (u16, u16),
 }
 
 impl Workspace {
+    pub fn load() -> io::Result<Self> {
+        let saved = SavedLayout::read(Path::new(PATH))?;
+        Ok(Self {
+            views: saved.views,
+            tree: saved.tree,
+            ..Self::default()
+        })
+    }
+
+    pub fn saved(&self) -> SavedLayout {
+        SavedLayout {
+            version: 1,
+            views: self.views.clone(),
+            tree: self.tree.clone(),
+        }
+    }
+
     pub fn apply_preset(&mut self, preset: Preset) {
-        if matches!(preset, Preset::Default) {
-            let resize_mode = self.resize_mode;
-            *self = Self {
-                resize_mode,
-                ..Self::default()
-            };
+        if matches!(preset, Preset::Reset) {
+            *self = Self::default();
             return;
         }
-        fn arrange(panes: &[usize], axis: Axis) -> Tile {
-            match panes {
-                [pane] => Tile::Pane(*pane),
-                _ => {
-                    let (first, second) = panes.split_at(panes.len().div_ceil(2));
-                    Tile::split(axis, arrange(first, axis), arrange(second, axis))
-                }
-            }
-        }
-        let mut panes = Vec::new();
-        self.tree.visit(&mut |pane| panes.push(pane));
+        let panes = self.order();
         self.tree = match preset {
             Preset::Columns => arrange(&panes, Axis::Columns),
             Preset::Rows => arrange(&panes, Axis::Rows),
-            Preset::Grid if panes.len() > 2 => {
-                let (left, right) = panes.split_at(panes.len() / 2);
-                Tile::split(
-                    Axis::Columns,
-                    arrange(left, Axis::Rows),
-                    arrange(right, Axis::Rows),
-                )
-            }
-            _ => arrange(&panes, Axis::Auto),
+            Preset::Grid => grid(&panes),
+            Preset::Reset => unreachable!(),
         };
-        self.widths = [None; 4];
+        self.finish_structure();
+    }
+
+    fn order(&self) -> Vec<usize> {
+        let mut panes = Vec::with_capacity(self.views.len());
+        self.tree.visit(&mut |pane| panes.push(pane));
+        panes
+    }
+
+    fn finish_structure(&mut self) {
+        self.compact = None;
+        self.dragging = None;
+        self.zoomed = false;
     }
 
     pub fn focused_view(&self) -> View {
@@ -335,26 +473,35 @@ impl Workspace {
             self.views[pane] = view;
         }
         self.focused = pane;
+        self.compact = None;
     }
 
-    pub fn can_add(&self) -> bool {
-        self.views.len() < View::ALL.len()
-    }
-
-    pub fn insert_after(&mut self, pane: usize) {
-        if let Some(view) = View::ALL
+    pub fn missing(&self) -> Vec<View> {
+        View::ALL
             .into_iter()
-            .find(|view| !self.views.contains(view))
-        {
-            self.insert(pane, view, Axis::Auto);
-        }
+            .filter(|view| !self.views.contains(view))
+            .collect()
+    }
+
+    pub fn add_beside(&mut self, pane: usize, view: View, area: Rect) {
+        let columns = self.views[pane].minimum().0 + view.minimum().0 + 1;
+        let axis = if area.width >= columns {
+            Axis::Columns
+        } else {
+            Axis::Rows
+        };
+        self.focused = self.insert(pane, view, axis);
     }
 
     fn insert(&mut self, pane: usize, view: View, axis: Axis) -> usize {
         let id = self.views.len();
-        *self.tree.pane_mut(pane).expect("pane exists") =
-            Tile::split(axis, Tile::Pane(pane), Tile::Pane(id));
+        let first = u32::from(self.views[pane].preferred().along(axis));
+        let second = u32::from(view.preferred().along(axis));
+        let mut split = Tile::split(axis, Tile::Pane(pane), Tile::Pane(id));
+        split.resize(&[], (SCALE * first / (first + second)) as u16);
+        *self.tree.find_mut(pane).expect("pane exists") = split;
         self.views.push(view);
+        self.finish_structure();
         id
     }
 
@@ -362,216 +509,168 @@ impl Workspace {
         if self.views.len() <= 1 {
             return;
         }
+        let order = self.order();
+        let focused = if self.focused == pane {
+            let index = order.iter().position(|id| *id == pane).unwrap();
+            order
+                .get(index + 1)
+                .copied()
+                .unwrap_or(order[index.saturating_sub(1)])
+        } else {
+            self.focused
+        };
         self.tree = self.tree.clone().remove(pane).expect("another pane exists");
         self.views.remove(pane);
-        self.widths[pane..].rotate_left(1);
-        self.widths[3] = None;
-        self.focused = if self.focused > pane {
-            self.focused - 1
-        } else {
-            self.focused.min(self.views.len() - 1)
-        };
-        self.dragging = None;
+        self.focused = focused - usize::from(focused > pane);
+        self.finish_structure();
     }
 
     pub fn show_traffic(&mut self) {
-        let pane = self
+        self.focused = self
             .views
             .iter()
             .position(|view| *view == View::Traffic)
-            .unwrap_or_else(|| self.insert(self.last(), View::Traffic, Axis::Rows));
-        self.focused = pane;
-    }
-
-    pub fn last(&self) -> usize {
-        let mut last = 0;
-        self.tree.visit(&mut |id| last = id);
-        last
+            .unwrap_or_else(|| {
+                let pane = self
+                    .views
+                    .iter()
+                    .position(|view| *view == View::Inspector)
+                    .unwrap_or_else(|| self.last());
+                self.insert(pane, View::Traffic, Axis::Rows)
+            });
     }
 
     pub fn show_inspector(&mut self) -> usize {
-        if let Some(pane) = self.views.iter().position(|view| *view == View::Inspector) {
+        self.show(View::Inspector, Axis::Columns)
+    }
+
+    fn show(&mut self, view: View, axis: Axis) -> usize {
+        if let Some(pane) = self.views.iter().position(|active| *active == view) {
             return pane;
         }
-        let pane = (0..self.views.len())
-            .find(|pane| *pane != self.focused && self.views[*pane] != View::Traffic);
-        if let Some(pane) = pane {
-            self.views[pane] = View::Inspector;
-            pane
-        } else {
-            self.insert(self.last(), View::Inspector, Axis::Auto)
-        }
+        self.insert(self.focused, view, axis)
+    }
+
+    pub fn last(&self) -> usize {
+        self.order().last().copied().unwrap_or(0)
     }
 
     pub fn focus_next(&mut self, reverse: bool) {
-        let mut order = Vec::with_capacity(self.views.len());
-        self.tree.visit(&mut |id| order.push(id));
+        let order = self.order();
         let index = order.iter().position(|id| *id == self.focused).unwrap_or(0);
         self.focused = order[(index + if reverse { order.len() - 1 } else { 1 }) % order.len()];
     }
 
-    pub fn dock(&mut self, source: usize, target: usize, bounds: Rect, point: Position) {
-        if source == target || bounds.is_empty() {
-            return;
+    pub fn docked(&self, source: usize, target: usize, side: Dock, area: Rect) -> Option<Self> {
+        if source == target || self.zoomed {
+            return None;
         }
-        let (axis, before) = match Dock::at(bounds, point) {
+        let mut next = self.clone();
+        let (axis, before) = match side {
             Dock::Above => (Axis::Rows, true),
             Dock::Below => (Axis::Rows, false),
             Dock::Left => (Axis::Columns, true),
             Dock::Right => (Axis::Columns, false),
             Dock::Swap => {
-                self.views.swap(source, target);
-                self.focused = target;
-                return;
+                let was_fitted = self.tree.minimum(&self.views).fits(area);
+                next.views.swap(source, target);
+                next.focused = target;
+                next.finish_structure();
+                return (!was_fitted || next.tree.minimum(&next.views).fits(area)).then_some(next);
             }
         };
-        let view = self.views[source];
-        self.close(source);
+        let view = next.views[source];
+        next.close(source);
         let target = target - usize::from(source < target);
-        let id = self.views.len();
-        let moving = Tile::Pane(id);
+        let id = next.views.len();
         let anchor = Tile::Pane(target);
+        let moving = Tile::Pane(id);
         let (first, second) = if before {
             (moving, anchor)
         } else {
             (anchor, moving)
         };
-        *self.tree.pane_mut(target).expect("drop target exists") = Tile::split(axis, first, second);
-        self.views.push(view);
-        self.focused = id;
+        *next.tree.find_mut(target)? = Tile::split(axis, first, second);
+        next.views.push(view);
+        next.focused = id;
+        next.tree.minimum(&next.views).fits(area).then_some(next)
     }
 
-    pub fn resize_by(&mut self, area: Rect, percent: i32) {
+    pub fn resize_by(&mut self, area: Rect, axis: Axis, cells: i32) {
         let layout = self.layout(area);
-        let mut choices = layout.paths.iter().enumerate().filter(|(_, path)| {
-            let mut tile = &self.tree;
-            for side in path.iter().copied() {
-                let Tile::Split { first, second, .. } = tile else {
-                    return false;
-                };
-                tile = if side { second } else { first };
-            }
-            tile.contains(self.focused)
-        });
-        let Some((id, _)) = choices.next_back() else {
+        let Some(id) = layout.geometry.iter().rposition(|divider| {
+            divider.axis == axis && layout.tree.at(&divider.path).contains(self.focused)
+        }) else {
             return;
         };
-        let divider = layout.dividers[id];
-        let stacked = layout.stacked[id];
-        let span = if stacked {
-            layout.bounds[id].height
-        } else {
-            layout.bounds[id].width
-        };
-        let delta = i32::from(span) * percent / 100;
-        let slide = |value: u16| (i32::from(value) + delta).clamp(0, i32::from(u16::MAX)) as u16;
-        let point = if stacked {
-            Position::new(divider.x, slide(divider.y))
-        } else {
-            Position::new(slide(divider.x), divider.y)
+        let grip = layout.dividers[id];
+        let slide = |from: u16| (i32::from(from) + cells).clamp(0, i32::from(u16::MAX)) as u16;
+        let point = match axis {
+            Axis::Columns => Position::new(slide(grip.x), grip.y),
+            Axis::Rows => Position::new(grip.x, slide(grip.y)),
         };
         self.resize_at(area, id, point);
     }
 
     pub fn resize_at(&mut self, area: Rect, divider: usize, point: Position) {
         let layout = self.layout(area);
-        let Some(bounds) = layout.bounds.get(divider) else {
+        let Some(grip) = layout.geometry.get(divider) else {
             return;
         };
-        let (offset, span, threshold) = if layout.stacked[divider] {
-            (point.y.saturating_sub(bounds.y), bounds.height, 3)
-        } else {
-            (point.x.saturating_sub(bounds.x), bounds.width, 17)
+        let (offset, span) = match grip.axis {
+            Axis::Rows => (point.y.saturating_sub(grip.bounds.y), grip.bounds.height),
+            Axis::Columns => (point.x.saturating_sub(grip.bounds.x), grip.bounds.width),
         };
-        let available = span.saturating_sub(1);
-        let minimum = threshold.min(available / 2);
-        let cells = offset.clamp(minimum, available - minimum);
-        let next = (u32::from(cells) * 10_000).div_ceil(u32::from(available.max(1))) as u16;
-        if let Some((_, ratio)) = self.tree.split_mut(&layout.paths[divider]) {
-            *ratio = Some(next);
+        let space = span - 1;
+        let (first, second) = grip.minimum;
+        let cells = offset.clamp(first, space - second);
+        let next = (u32::from(cells) * SCALE).div_ceil(u32::from(space)) as u16;
+        if layout.presentation == Presentation::Planned {
+            self.tree.resize(&grip.path, next);
+        } else {
+            let mut tree = layout.tree;
+            tree.resize(&grip.path, next);
+            self.compact = Some((layout.presentation, tree));
         }
     }
 
-    pub fn resize_edge(&mut self, area: Rect, pane: usize, delta: i32, mode: ResizeMode) {
-        if delta == 0 {
-            return;
+    fn presentation(&self, area: Rect) -> (Presentation, Tile) {
+        if self.zoomed {
+            return (Presentation::Zoom, Tile::Pane(self.focused));
         }
-        let layout = self.layout(area);
-        let width = i32::from(layout.panes[pane].width);
-        let slot = i32::from(layout.slots[pane].width);
-        if mode == ResizeMode::Independent {
-            self.widths[pane] = Some((width + delta).clamp(slot.min(12), slot) as u16);
-            return;
+        if self.tree.minimum(&self.views).fits(area) {
+            return (Presentation::Planned, self.tree.clone());
         }
-
-        // Allocate the width change across all horizontal sibling branches on the
-        // way to the root. Vertically stacked panes share their column width.
-        let desired = (width + delta).max(slot.min(17));
-        self.widths[pane] = None;
-        let change = desired - slot;
-        let mut branches = Vec::new();
-        for (id, path) in layout.paths.iter().enumerate() {
-            if layout.stacked[id] {
-                continue;
+        let panes = self.order();
+        let candidates = [
+            (Presentation::CompactGrid, grid(&panes)),
+            (Presentation::CompactStack, arrange(&panes, Axis::Rows)),
+            (Presentation::CompactColumns, arrange(&panes, Axis::Columns)),
+        ];
+        for (kind, tree) in candidates {
+            if tree.minimum(&self.views).fits(area) {
+                let tree = self
+                    .compact
+                    .as_ref()
+                    .filter(|(saved, _)| *saved == kind)
+                    .map_or(tree, |(_, saved)| saved.clone());
+                return (kind, tree);
             }
-            let Some(Tile::Split { first, second, .. }) = self.tree.at(path) else {
-                continue;
-            };
-            let left = first.contains(pane);
-            if !left && !second.contains(pane) {
-                continue;
-            }
-            let bounds = layout.bounds[id];
-            let divider = layout.dividers[id];
-            let sibling = if left {
-                bounds.right() - divider.right()
-            } else {
-                divider.x - bounds.x
-            };
-            let capacity = if change >= 0 {
-                sibling.saturating_sub(17)
-            } else {
-                sibling.max(1)
-            };
-            branches.push((id, left, i32::from(sibling), i32::from(capacity)));
         }
-        let mut total: i32 = branches.iter().map(|branch| branch.3).sum();
-        let mut remaining = if change > 0 {
-            change.min(total)
-        } else {
-            change
-        };
-        let mut parent_delta = 0;
-        for (id, left, sibling, capacity) in branches {
-            let share = if total == 0 {
-                0
-            } else {
-                remaining * capacity / total
-            };
-            total -= capacity;
-            remaining -= share;
-            let available =
-                (i32::from(layout.bounds[id].width.saturating_sub(1)) + parent_delta).max(1);
-            let sibling = (sibling - share).clamp(0, available);
-            let first = if left { available - sibling } else { sibling };
-            if let Some((axis, ratio)) = self.tree.split_mut(&layout.paths[id]) {
-                *axis = Axis::Columns;
-                *ratio = Some(((first * 10_000 + available - 1) / available) as u16);
-            }
-            parent_delta += share;
-        }
+        (Presentation::Focus, Tile::Pane(self.focused))
     }
 
     pub fn layout(&self, area: Rect) -> Split {
+        let (presentation, tree) = self.presentation(area);
         let mut result = Split {
             panes: vec![Rect::default(); self.views.len()],
-            slots: vec![Rect::default(); self.views.len()],
             dividers: Vec::new(),
             stacked: Vec::new(),
-            bounds: Vec::new(),
-            paths: Vec::new(),
+            geometry: Vec::new(),
+            presentation,
+            tree: tree.clone(),
         };
-        self.place(&self.tree, area, &mut Vec::new(), &mut result);
+        self.place(&tree, area, &mut Vec::new(), &mut result);
         result
     }
 
@@ -584,40 +683,22 @@ impl Workspace {
         } = tile
         else {
             if let Tile::Pane(id) = tile {
-                result.slots[*id] = area;
-                let width = self.widths[*id].unwrap_or(area.width).min(area.width);
-                result.panes[*id] = Rect::new(area.x, area.y, width, area.height);
+                result.panes[*id] = area;
             }
             return;
         };
-        let stacked = match axis {
-            Axis::Rows => true,
-            Axis::Columns => false,
-            Axis::Auto => area.width < 60,
-        };
-        let span = if stacked { area.height } else { area.width };
-        let gap = u16::from(span >= 3);
-        let available = span - gap;
-        let threshold = if stacked { 3 } else { 17 };
-        let minimum = threshold.min(available / 2);
-        let first_cells = if let Some(ratio) = ratio {
-            (u32::from(available) * u32::from(*ratio) + 5000) / 10_000
-        } else if self.views.len() == 2
-            && !stacked
-            && first.contains(
-                self.views
-                    .iter()
-                    .position(|view| *view == View::Topology)
-                    .unwrap_or(usize::MAX),
-            )
-        {
-            52.max(u32::from(available) * 56 / 100)
+        let stacked = *axis == Axis::Rows;
+        let space = if stacked {
+            area.height - 1
         } else {
-            let a = u32::from(first.weight(&self.views));
-            let b = u32::from(second.weight(&self.views));
-            u32::from(available) * a / (a + b)
-        } as u16;
-        let at = first_cells.clamp(minimum, available - minimum);
+            area.width - 1
+        };
+        let minimum = (
+            first.minimum(&self.views).along(*axis),
+            second.minimum(&self.views).along(*axis),
+        );
+        let desired = ((u32::from(space) * u32::from(*ratio) + SCALE / 2) / SCALE) as u16;
+        let cut = desired.clamp(minimum.0, space - minimum.1);
         let segment = |offset, length| {
             if stacked {
                 Rect::new(area.x, area.y + offset, area.width, length)
@@ -625,15 +706,105 @@ impl Workspace {
                 Rect::new(area.x + offset, area.y, length, area.height)
             }
         };
-        result.dividers.push(segment(at, gap));
+        result.dividers.push(segment(cut, 1));
         result.stacked.push(stacked);
-        result.bounds.push(area);
-        result.paths.push(path.clone());
+        result.geometry.push(Divider {
+            bounds: area,
+            path: path.clone(),
+            axis: *axis,
+            minimum,
+        });
         path.push(false);
-        self.place(first, segment(0, at), path, result);
+        self.place(first, segment(0, cut), path, result);
         path.pop();
         path.push(true);
-        self.place(second, segment(at + gap, available - at), path, result);
+        self.place(second, segment(cut + 1, space - cut), path, result);
         path.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn four() -> Workspace {
+        let mut workspace = Workspace::default();
+        workspace.add_beside(1, View::Explorer, Rect::new(0, 0, 80, 35));
+        workspace.show_traffic();
+        workspace
+    }
+
+    #[test]
+    fn presets_and_compact_layouts_keep_every_visible_pane_inside_the_terminal() {
+        let mut workspace = four();
+        for preset in [Preset::Columns, Preset::Rows, Preset::Grid] {
+            workspace.apply_preset(preset);
+            for width in [0, 1, 27, 44, 80, 132, 220] {
+                for height in [0, 1, 9, 18, 37, 60] {
+                    let area = Rect::new(3, 4, width, height);
+                    let layout = workspace.layout(area);
+                    for (index, pane) in layout
+                        .panes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, pane)| !pane.is_empty())
+                    {
+                        assert_eq!(pane.intersection(area), *pane);
+                        for other in &layout.panes[..index] {
+                            assert!(!pane.intersects(*other));
+                        }
+                        if layout.presentation != Presentation::Focus {
+                            assert!(workspace.views[index].minimum().fits(*pane));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dividers_preserve_subtree_minimums_and_compact_changes_are_temporary() {
+        let mut workspace = four();
+        workspace.apply_preset(Preset::Columns);
+        let wide = Rect::new(0, 0, 160, 40);
+        let edge = workspace.layout(wide).dividers[0];
+        workspace.resize_at(wide, 0, Position::new(0, edge.y));
+        let planned = workspace.layout(wide);
+        assert_eq!(planned.dividers[0].x, 30 + 1 + 24);
+        let desired = workspace.saved();
+
+        let narrow = Rect::new(0, 0, 47, 41);
+        let compact = workspace.layout(narrow);
+        assert_eq!(compact.presentation, Presentation::CompactStack);
+        workspace.resize_at(narrow, 0, Position::new(0, compact.dividers[0].y + 2));
+        assert_eq!(workspace.saved(), desired);
+        assert_eq!(workspace.layout(wide).dividers, planned.dividers);
+    }
+
+    #[test]
+    fn layout_round_trips_and_rejects_stale_or_duplicate_pane_ids() {
+        let mut workspace = four();
+        workspace.apply_preset(Preset::Grid);
+        let layout = workspace.saved();
+        let path = std::env::temp_dir().join(format!(
+            "vis-virt-net-layout-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        layout.write(&path).unwrap();
+        assert_eq!(SavedLayout::read(&path).unwrap(), layout);
+        let duplicate = SavedLayout {
+            tree: Tile::split(Axis::Columns, Tile::Pane(0), Tile::Pane(0)),
+            ..layout
+        };
+        duplicate.write(&path).unwrap();
+        assert_eq!(
+            SavedLayout::read(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(path).unwrap();
     }
 }

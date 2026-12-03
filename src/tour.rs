@@ -13,7 +13,7 @@ use ratatui::{
 const PAGES: &[(&str, &[&str])] = &[
     ("Find your way", &[
         "Click a canvas object to inspect it. Use Scope to show a namespace and its descendants. Drag to pan, use + or - to zoom, and press 0 to fit.",
-        "Open Namespace with n to switch scopes. Dots in names such as lab.router create visual groups. Click a pane’s right border to add a view. Drag a pane title onto another pane to move or stack it.",
+        "Open Namespace with n to switch scopes. Dots in names such as lab.router create visual groups. Use + in a pane title to choose a view to add. Drag a pane title onto another pane to move or stack it.",
         "To explore without applying changes, start the app with sudo and --demo. The following pages walk through a small live lab.",
     ]),
     ("Create a two-namespace lab", &[

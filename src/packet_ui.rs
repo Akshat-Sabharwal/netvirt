@@ -614,7 +614,7 @@ fn display_end(
     }
 }
 
-pub(super) fn summary(packet: &Packet) -> String {
+fn summary(packet: &Packet, compact: bool) -> String {
     let meta = &packet.metadata;
     let source = display_end(
         packet.sending_endpoint.as_ref(),
@@ -632,10 +632,14 @@ pub(super) fn summary(packet: &Packet) -> String {
         Direction::In => "IN",
         Direction::Out => "OUT",
     };
-    format!(
-        "{direction} {} {} B  {source} → {dest}",
-        meta.protocol, packet.original_length
-    )
+    if compact {
+        format!("{direction} {}  {source} → {dest}", meta.protocol)
+    } else {
+        format!(
+            "{direction} {} {} B  {source} → {dest}",
+            meta.protocol, packet.original_length
+        )
+    }
 }
 
 fn tail(input: &str, width: u16) -> String {
@@ -767,7 +771,7 @@ pub(super) fn render(
         if let Some(packet) = browser.detail(history) {
             lines.push(Line::styled(packet.timestamp_utc.as_str(), theme::HEADING));
             if !browser.bytes_only {
-                lines.push(Line::raw(summary(packet)));
+                lines.push(Line::raw(summary(packet, false)));
                 lines.push(Line::raw(format!(
                     "Link type {} · captured {}/{} bytes",
                     packet.link_type, packet.captured_length, packet.original_length
@@ -846,7 +850,14 @@ pub(super) fn render(
                 .take(usize::from(results.height))
             {
                 let time = &packet.timestamp_utc;
-                let line = format!("{}  {}", &time[..23], summary(packet));
+                let text = summary(packet, results.width < 84);
+                let line = if results.width >= 84 {
+                    format!("{}  {text}", time.get(..23).unwrap_or(time))
+                } else if results.width >= 58 {
+                    format!("{}  {text}", time.get(11..19).unwrap_or(time))
+                } else {
+                    text
+                };
                 frame.render_widget(
                     Line::styled(
                         line,

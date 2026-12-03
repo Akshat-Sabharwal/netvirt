@@ -37,9 +37,11 @@ Press `e` or click **Export** to save JSON. The default path is `network-export.
 
 **Network Explorer** is the expandable list of interfaces, routes, and policy rules for the active namespace. Use `←` and `→` to collapse or expand a section and `Enter` to follow a peer or route to its interface. Press `j` to toggle raw JSON in Inspector. Interface state is green for `UP`, red for `DOWN`, and neutral when undetermined. IP addresses and prefixes are cyan, gateways (`via`) are magenta, and interface fields such as `dev` are blue.
 
-Click a pane title or press `p` to choose its view. Click **+** on a pane’s right border to add a pane, or **×** in its top right corner to close it. Drag a title over another pane to preview the drop. Release in the center to swap panes, or near an edge to dock on that side. **Layout** (`L`) offers Default, Side by side, Stacked, and Grid.
+Use **+** or `P` to choose a view to add, and **×** or `X` to close a pane. Click a title or press `p` to change the view in that slot. Drag the title over another pane to preview the layout. Drop at an edge to dock or in the center to swap. Press `Esc` to cancel a drag.
 
-Drag a pane’s right border to resize its width. In **Reflow neighbors** mode, the other columns share the width change. In **This pane only** mode, shrinking leaves a gap and growing uses that space, with other panes fixed. `Shift` while dragging temporarily switches modes. Vertical and horizontal split dividers remain resizable. `Tab` changes focus, `P` adds a pane, and `X` closes the focused pane.
+Drag the divider between panes to resize that split. **Alt + arrows** moves the nearest divider on that axis. Panes keep enough room for their contents and share the available space. **Layout** (`L`) offers Grid, Side by side, Stacked, and a reset to the original workspace. Use `Z` to maximize or restore the focused pane, and `Tab` to cycle focus.
+
+When the terminal shrinks, a temporary compact layout takes over. On very small terminals, `Tab` switches between full-size panes. Widen the terminal to recover your arrangement. The live app saves pane arrangement and divider sizes to `/var/lib/vis-virt-net/layout.json`.
 
 Namespace registry changes and kernel notifications for links, addresses, routes, and rules trigger a background inventory refresh. A roughly one-second poll covers changes without a notification. `r` requests a refresh. `q` or `Ctrl-C` quits.
 

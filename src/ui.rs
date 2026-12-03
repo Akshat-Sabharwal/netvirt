@@ -37,11 +37,13 @@ pub(super) struct HitAreas {
     pub pane_add: [Rect; 4],
     pub pane_close: [Rect; 4],
     pub layout: Rect,
+    pub layout_first: usize,
     pub dividers: Vec<Rect>,
     pub canvas: Rect,
     pub canvas_focus: Rect,
     pub topology_scope: Rect,
     pub shortcuts_max_scroll: usize,
+    pub shortcuts_page: u16,
     zoom_buttons: [Rect; 3],
     pub diagram: diagram::Hits,
     pub popup_rows: Rect,
@@ -75,16 +77,32 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let [bar, workspace, status, operations] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(0),
-        Constraint::Length(u16::from(!app.status.is_empty())),
+        Constraint::Length(1),
         Constraint::Length(rows),
     ])
     .areas(area);
     navbar(f, app, bar);
     operation_bar(f, app, operations, slots);
-    draw_workspace(f, app, workspace);
+    let presentation = draw_workspace(f, app, workspace);
     if status.height > 0 {
+        let message = if app.pane_move.is_some_and(|(_, _, point)| point.is_some()) {
+            "Drag to a pane edge to dock or to the center to swap · Esc cancel"
+        } else if app.workspace.dragging.is_some() {
+            "Resizing divider · Esc cancel"
+        } else if matches!(app.mode, Mode::LayoutPicker { .. }) {
+            "Layout preview · Enter apply · Esc cancel"
+        } else if app.status.is_empty()
+            || matches!(
+                app.status.as_str(),
+                "Inventory updated" | "Refreshing inventory…"
+            )
+        {
+            presentation.hint().unwrap_or(app.status.as_str())
+        } else {
+            app.status.as_str()
+        };
         f.render_widget(
-            Paragraph::new(app.status.as_str()).style(theme::MUTED),
+            Paragraph::new(message).style(theme::MUTED),
             status.inner(Margin::new(u16::from(status.width >= 10), 0)),
         );
     }
@@ -94,7 +112,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Mode::Normal | Mode::Theme { .. } => {}
         Mode::LayoutPicker { cursor } => layout_picker(f, app, overlay, *cursor),
         Mode::TrafficScope { cursor } => traffic_scope_picker(f, app, overlay, *cursor),
-        Mode::PanePicker { pane, item } => pane_picker(f, app, overlay, *pane, *item),
+        Mode::PanePicker { pane, item, add } => pane_picker(f, app, overlay, *pane, *item, *add),
         Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
         Mode::Shortcuts { scroll } => shortcuts(f, app, overlay, *scroll),
         Mode::Tour(state) => app.hit.tour = tour::render(f, overlay, state),
@@ -275,7 +293,11 @@ fn theme_editor(f: &mut ratatui::Frame, app: &mut App, area: Rect, role: usize, 
     );
 }
 
-fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
+fn draw_workspace(
+    f: &mut ratatui::Frame,
+    app: &mut App,
+    area: Rect,
+) -> crate::workspace::Presentation {
     app.hit.workspace = area;
     let split = app.workspace.layout(area);
     app.hit.dividers = split.dividers.clone();
@@ -289,7 +311,13 @@ fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     }
     for (index, bounds) in split.panes.into_iter().enumerate() {
         app.hit.pane_frames[index] = bounds;
+        if bounds.is_empty() {
+            continue;
+        }
         let view = app.workspace.views[index];
+        let control_width = 2
+            + u16::from(app.workspace.views.len() > 1)
+            + u16::from(!app.workspace.missing().is_empty());
         let label = match view {
             View::Topology if bounds.width < 23 => "Topo",
             View::Explorer if bounds.width < 23 => "Explorer",
@@ -297,7 +325,8 @@ fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             _ => view.label(),
         };
         let title = format!(" {label} ▾ ");
-        let title_width = (Line::raw(&title).width() as u16).min(bounds.width.saturating_sub(2));
+        let title_width =
+            (Line::raw(&title).width() as u16).min(bounds.width.saturating_sub(control_width));
         app.hit.pane_titles[index] = Rect::new(
             bounds.x.saturating_add(1),
             bounds.y,
@@ -305,7 +334,7 @@ fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             bounds.height.min(1),
         );
         let title = if view == View::Topology {
-            let remaining = bounds.width.saturating_sub(title_width + 2);
+            let remaining = bounds.width.saturating_sub(title_width + control_width);
             let scope = app.canvas_scope_name().unwrap_or("All");
             let full = format!("Scope {scope} ▾ ");
             let tab = if Line::raw(&full).width() <= usize::from(remaining) {
@@ -339,32 +368,63 @@ fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             View::Inspector => draw_inspector(f, app, body),
             View::Traffic => draw_traffic(f, app, body),
         }
-        if bounds.width >= 4 && bounds.height >= 3 {
-            let grip = Rect::new(bounds.right() - 1, bounds.y + 1, 1, bounds.height - 1);
-            app.hit.pane_add[index] = grip;
-            let marker = Rect::new(grip.x, grip.y + grip.height / 2, 1, 1);
-            let label = if app.workspace.can_add() { "+" } else { "↔" };
-            f.render_widget(Line::styled(label, theme::FOCUSED), marker);
+        if bounds.width >= 7 && bounds.height >= 2 {
+            let mut x = bounds.right() - 2;
             if app.workspace.views.len() > 1 {
-                let close = Rect::new(grip.x, bounds.y, 1, 1);
+                let close = Rect::new(x, bounds.y, 1, 1);
                 app.hit.pane_close[index] = close;
                 f.render_widget(Line::styled("×", theme::MUTED), close);
+                x -= 1;
+            }
+            if !app.workspace.missing().is_empty() {
+                let add = Rect::new(x, bounds.y, 1, 1);
+                app.hit.pane_add[index] = add;
+                f.render_widget(Line::styled("+", theme::FOCUSED), add);
             }
         }
     }
     if let Some((source, _, Some(point))) = app.pane_move {
-        if let Some((_, target)) = app
-            .hit
-            .pane_frames
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(index, bounds)| *index != source && bounds.contains(point))
-        {
-            let (preview, label) = crate::workspace::Dock::at(target, point).preview(target);
-            f.render_widget(Block::default().style(theme::SELECTED), preview);
-            f.render_widget(panel(format!(" {label} "), true), preview);
+        if let Some((dock, next)) = app.pane_drop(source, point) {
+            if let Some(next) = next {
+                layout_preview(f, area, &next, dock.label());
+            } else {
+                let popup = center(area, 41, 3);
+                f.render_widget(Clear, popup);
+                f.render_widget(panel(" Drop needs more room ", true), popup);
+            }
         }
+    } else if let Mode::LayoutPicker { cursor } = app.mode {
+        let mut next = app.workspace.clone();
+        let label = if let Some(preset) = crate::workspace::Preset::ALL.get(cursor) {
+            next.apply_preset(*preset);
+            "Preview"
+        } else {
+            next.zoomed = !next.zoomed;
+            "Preview"
+        };
+        layout_preview(f, area, &next, label);
+    }
+    split.presentation
+}
+
+fn layout_preview(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    next: &crate::workspace::Workspace,
+    caption: &str,
+) {
+    f.render_widget(Clear, area);
+    for (id, bounds) in next.layout(area).panes.into_iter().enumerate() {
+        if bounds.is_empty() {
+            continue;
+        }
+        let view = next.views[id].label();
+        let title = if next.focused == id {
+            format!(" {caption} · {view} ")
+        } else {
+            format!(" {view} ")
+        };
+        f.render_widget(panel(title, next.focused == id), bounds);
     }
 }
 
@@ -380,16 +440,18 @@ fn layout_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, cursor: usiz
     let panel = panel(" Layout ", true).padding(Padding::horizontal(1));
     let rows = panel.inner(popup);
     app.hit.popup_rows = rows;
+    let first = cursor.saturating_sub(usize::from(rows.height.saturating_sub(1)));
+    app.hit.layout_first = first;
     f.render_widget(Clear, popup);
     f.render_widget(panel, popup);
-    let resize = format!("Resize: {}", app.workspace.resize_mode.label());
-    for index in 0..(Preset::ALL.len() + 1).min(usize::from(rows.height)) {
-        let label = if let Some(preset) = Preset::ALL.get(index) {
-            preset.label()
-        } else {
-            &resize
-        };
-        let row = Rect::new(rows.x, rows.y + index as u16, rows.width, 1);
+    let zoom = if app.workspace.zoomed {
+        "Restore panes (Z)"
+    } else {
+        "Maximize focused pane (Z)"
+    };
+    for index in first..(Preset::ALL.len() + 1).min(first + usize::from(rows.height)) {
+        let label = Preset::ALL.get(index).map_or(zoom, |preset| preset.label());
+        let row = Rect::new(rows.x, rows.y + (index - first) as u16, rows.width, 1);
         let style = if cursor == index {
             theme::SELECTED
         } else {
@@ -489,10 +551,11 @@ fn draw_divider(f: &mut ratatui::Frame, divider: Rect, stacked: bool, dragging: 
     });
     if !divider.is_empty() {
         if stacked {
-            let mut grip = "─".repeat(divider.width as usize);
+            let dash = if dragging { "─" } else { "┄" };
+            let mut grip = dash.repeat(divider.width as usize);
             if divider.width >= 5 {
-                let midpoint = divider.width as usize / 2 * "─".len();
-                grip.replace_range(midpoint..midpoint + "─".len(), "↕");
+                let midpoint = divider.width as usize / 2 * dash.len();
+                grip.replace_range(midpoint..midpoint + dash.len(), "↕");
             }
             f.render_widget(Line::styled(grip, style), divider);
         } else {
@@ -502,7 +565,7 @@ fn draw_divider(f: &mut ratatui::Frame, divider: Rect, stacked: bool, dragging: 
                 } else if dragging {
                     "│"
                 } else {
-                    " "
+                    "┊"
                 };
                 f.render_widget(
                     Line::styled(symbol, style),
@@ -554,7 +617,8 @@ fn canvas_toolbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         format!(" {}% ", app.diagram.zoom.percent())
     };
     let fit_label = if area.width < 20 { "[Fit]" } else { " [Fit]" };
-    let scope_control = if area.width < 29 {
+    let narrow_route = area.width < 50 && matches!(app.selected, crate::explorer::Node::Route(_));
+    let scope_control = if area.width < 29 || narrow_route {
         ""
     } else if matches!(app.canvas_focus, CanvasFocus::Overview) {
         " [Focus]"
@@ -957,24 +1021,28 @@ fn scope_dropdown(area: Rect, anchor: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-fn pane_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, pane: usize, selected: usize) {
-    let rect = dropdown(
-        area,
-        app.hit.pane_titles[pane],
-        29,
-        View::ALL.len() as u16 + 2,
-    );
-    let border =
-        panel(" Pane view ", true).padding(Padding::horizontal(u16::from(rect.width >= 14)));
+fn pane_picker(
+    f: &mut ratatui::Frame,
+    app: &mut App,
+    area: Rect,
+    pane: usize,
+    selected: usize,
+    add: bool,
+) {
+    let views = app.pane_choices(add);
+    let anchor = if add {
+        app.hit.pane_add[pane]
+    } else {
+        app.hit.pane_titles[pane]
+    };
+    let rect = scope_dropdown(area, anchor, 29, views.len() as u16 + 2);
+    let title = if add { " Add pane " } else { " Pane view " };
+    let border = panel(title, true).padding(Padding::horizontal(u16::from(rect.width >= 14)));
     let rows = border.inner(rect);
     app.hit.popup_rows = rows;
     f.render_widget(Clear, rect);
     f.render_widget(border, rect);
-    for (index, view) in View::ALL
-        .into_iter()
-        .take(usize::from(rows.height))
-        .enumerate()
-    {
+    for (index, view) in views.into_iter().take(usize::from(rows.height)).enumerate() {
         let style = if index == selected {
             theme::SELECTED
         } else {
@@ -1092,8 +1160,8 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             ("n, t", "Pick a namespace or open the tour"),
             ("Enter", "Focus a frame, follow a peer, or open a branch"),
             ("Tab, p, P, X", "Focus, choose, add, or close a pane"),
-            ("L", "Choose a pane layout or resize mode"),
-            ("Alt-←, Alt-→", "Resize panes"),
+            ("L, Z", "Choose layout or maximize a pane"),
+            ("Alt + arrows", "Move the nearest divider"),
             ("1, 2, 3, 4", "Namespace, routes, rules, output"),
         ],
         &[
@@ -1136,6 +1204,7 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
     app.hit.shortcuts_max_scroll = content
         .line_count(body.width)
         .saturating_sub(usize::from(body.height));
+    app.hit.shortcuts_page = body.height.saturating_sub(1).max(1);
     f.render_widget(Clear, rect);
     f.render_widget(border, rect);
     f.render_widget(

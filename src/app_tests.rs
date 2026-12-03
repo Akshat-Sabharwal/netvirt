@@ -440,7 +440,8 @@ fn hotkeys_expose_focus_at_the_top_and_scroll_in_a_short_terminal() {
     assert!(row.contains("│  f  "));
     assert!(fixture.app.hit.shortcuts_max_scroll > 0);
     fixture.key(KeyCode::PageDown);
-    fixture.key(KeyCode::PageDown);
+    assert!(matches!(fixture.app.mode, Mode::Shortcuts { scroll } if scroll > 0));
+    fixture.key(KeyCode::End);
     assert!(frame(&mut fixture.app, 60, 19)
         .join("\n")
         .contains("Close menu or exit"));
@@ -533,46 +534,21 @@ fn a_dragged_pane_docks_above_another_and_resizes_independently() {
 }
 
 #[test]
-fn pane_close_is_clickable_and_right_edge_supports_both_resize_modes() {
+fn pane_buttons_offer_a_view_picker_and_close_without_resizing() {
     let mut fixture = Fixture::new();
-    fixture.key(KeyCode::Char('P'));
-    fixture.key(KeyCode::Char('L'));
-    assert!(frame(&mut fixture.app, 160, 40)
-        .join("\n")
-        .contains("Resize: Reflow neighbors"));
-    fixture.key(KeyCode::Down);
+    frame(&mut fixture.app, 160, 40);
+    let original = fixture.app.hit.pane_frames;
+    let add = fixture.app.hit.pane_add[1].as_position();
+    click(&mut fixture.app, add, MouseButton::Left);
+    assert_eq!(fixture.app.workspace.views.len(), 2);
+    let picker = frame(&mut fixture.app, 160, 40).join("\n");
+    assert!(picker.contains("Add pane") && picker.contains("Network Explorer"));
+
     fixture.key(KeyCode::Enter);
     frame(&mut fixture.app, 160, 40);
-    let baseline = fixture.app.hit.pane_frames;
-    let grip = fixture.app.hit.pane_add[0];
-    let start = Position::new(grip.x, grip.y + 1);
-    let end = Position::new(start.x - 11, start.y);
-    for (point, kind) in [
-        (start, MouseEventKind::Down(MouseButton::Left)),
-        (end, MouseEventKind::Drag(MouseButton::Left)),
-        (end, MouseEventKind::Up(MouseButton::Left)),
-    ] {
-        mouse_with_modifiers(&mut fixture.app, point, kind, KeyModifiers::SHIFT);
-    }
-    frame(&mut fixture.app, 160, 40);
-    let independent = fixture.app.hit.pane_frames;
-    assert_eq!(independent[0].width, baseline[0].width - 11);
-    assert_eq!(&independent[1..3], &baseline[1..3]);
+    assert_eq!(fixture.app.workspace.focused_view(), View::Explorer);
+    assert_eq!(fixture.app.hit.pane_frames[0], original[0]);
 
-    let grip = fixture.app.hit.pane_add[0];
-    let start = Position::new(grip.x, grip.y + 1);
-    let end = Position::new(start.x + 24, start.y);
-    for (point, kind) in [
-        (start, MouseEventKind::Down(MouseButton::Left)),
-        (end, MouseEventKind::Drag(MouseButton::Left)),
-        (end, MouseEventKind::Up(MouseButton::Left)),
-    ] {
-        mouse(&mut fixture.app, point, kind);
-    }
-    frame(&mut fixture.app, 160, 40);
-    let pushed = fixture.app.hit.pane_frames;
-    assert!((i32::from(pushed[0].width) - i32::from(independent[0].width) - 24).abs() <= 1);
-    assert!(pushed[1].width < baseline[1].width && pushed[2].width < baseline[2].width);
     let close = fixture.app.hit.pane_close[2].as_position();
     click(&mut fixture.app, close, MouseButton::Left);
     frame(&mut fixture.app, 160, 40);
@@ -580,6 +556,32 @@ fn pane_close_is_clickable_and_right_edge_supports_both_resize_modes() {
         fixture.app.workspace.views,
         [View::Topology, View::Inspector]
     );
+    assert_eq!(fixture.app.hit.pane_frames, original);
+}
+
+#[test]
+fn pane_preset_and_maximize_keep_views_and_restore_the_split() {
+    let mut fixture = Fixture::new();
+    fixture.key(KeyCode::Char('P'));
+    fixture.key(KeyCode::Enter);
+    fixture.key(KeyCode::Char('L'));
+    fixture.key(KeyCode::Down);
+    fixture.key(KeyCode::Down);
+    fixture.key(KeyCode::Enter);
+    frame(&mut fixture.app, 160, 40);
+    let frames = fixture.app.hit.pane_frames;
+    assert!(frames[0].bottom() < frames[2].y && frames[2].bottom() < frames[1].y);
+    let arrangement = fixture.app.workspace.saved();
+    fixture.key(KeyCode::Char('Z'));
+    let maximized = frame(&mut fixture.app, 160, 40).join("\n");
+    assert!(maximized.contains("Pane maximized"));
+    assert!(fixture.app.hit.pane_frames[0].is_empty());
+    assert!(fixture.app.hit.pane_frames[1].is_empty());
+    assert_eq!(fixture.app.hit.pane_frames[2], fixture.app.hit.workspace);
+    fixture.key(KeyCode::Char('Z'));
+    frame(&mut fixture.app, 160, 40);
+    assert_eq!(fixture.app.workspace.saved(), arrangement);
+    assert_eq!(fixture.app.hit.pane_frames, frames);
 }
 
 #[test]
@@ -633,11 +635,8 @@ fn third_pane_uses_the_missing_view_and_each_splitter_can_move_independently() {
     let mut fixture = Fixture::new();
     frame(&mut fixture.app, 160, 40);
     let edge = fixture.app.hit.pane_add[1];
-    click(
-        &mut fixture.app,
-        Position::new(edge.x, edge.y + 1),
-        MouseButton::Left,
-    );
+    click(&mut fixture.app, edge.as_position(), MouseButton::Left);
+    fixture.key(KeyCode::Enter);
     assert_eq!(
         fixture.app.workspace.views,
         [View::Topology, View::Inspector, View::Explorer]
@@ -646,7 +645,7 @@ fn third_pane_uses_the_missing_view_and_each_splitter_can_move_independently() {
     let first = fixture.app.hit.dividers[0];
     let second = fixture.app.hit.dividers[1];
     let start = Position::new(second.x, second.y + 1);
-    let end = Position::new(second.x + 6, second.y + 1);
+    let end = Position::new(second.x - 4, second.y + 1);
     mouse(
         &mut fixture.app,
         start,
@@ -661,8 +660,6 @@ fn third_pane_uses_the_missing_view_and_each_splitter_can_move_independently() {
     frame(&mut fixture.app, 160, 40);
     assert_eq!(fixture.app.hit.dividers[0], first);
     assert_eq!(fixture.app.hit.dividers[1].x, end.x);
-    fixture.key(KeyCode::Tab);
-    fixture.key(KeyCode::Tab);
     assert_eq!(fixture.app.workspace.focused_view(), View::Explorer);
     fixture.key(KeyCode::Char('X'));
     assert_eq!(
@@ -676,7 +673,14 @@ fn third_pane_uses_the_missing_view_and_each_splitter_can_move_independently() {
 fn inspector_route_click_reveals_and_highlights_the_route_and_its_egress() {
     let mut fixture = Fixture::new();
     fixture.key(KeyCode::Char('P'));
+    fixture.key(KeyCode::Enter);
     fixture.key(KeyCode::Char('2'));
+    frame(&mut fixture.app, 172, 40);
+    let area = fixture.app.hit.workspace;
+    fixture
+        .app
+        .workspace
+        .resize_at(area, 0, Position::new(area.right() - 32, area.y));
     let screen = frame(&mut fixture.app, 172, 40);
     let route = position(&screen, "↗ IPv4  10.42.0.0/24");
     let bounds = fixture.app.hit.inspector_routes[0].0;
@@ -913,7 +917,12 @@ fn pane_picker_replaces_or_swaps_views_and_keeps_selection() {
     );
     assert_eq!(
         fixture.app.workspace.views,
-        [View::Topology, View::Inspector]
+        [View::Topology, View::Explorer]
+    );
+    fixture.key(KeyCode::Char('4'));
+    assert_eq!(
+        fixture.app.workspace.views,
+        [View::Topology, View::Explorer, View::Inspector]
     );
 }
 

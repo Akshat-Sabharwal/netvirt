@@ -43,7 +43,7 @@ use std::{
 };
 use system::NamespaceChange;
 use watch::NetworkWatch;
-use workspace::{Preset, ResizeMode, View, Workspace};
+use workspace::{Axis, Dock, Preset, View, Workspace};
 
 enum Done {
     Snapshot(Snapshot),
@@ -117,7 +117,7 @@ enum Mode {
     LayoutPicker { cursor: usize },
     TrafficScope { cursor: usize },
     Theme { role: usize, channel: usize },
-    PanePicker { pane: usize, item: usize },
+    PanePicker { pane: usize, item: usize, add: bool },
     NamespacePicker { topology: bool },
     Shortcuts { scroll: usize },
     Tour(tour::Tour),
@@ -169,7 +169,7 @@ struct App {
     traffic_manual: bool,
     traffic_scope: Option<CanvasFocus>,
     pane_move: Option<(usize, Position, Option<Position>)>,
-    pane_resize: Option<PaneResize>,
+    resize_origin: Option<Workspace>,
     completion: completion::Cycle,
     camera: Option<diagram::Camera>,
     canvas_drag: Option<CanvasDrag>,
@@ -191,14 +191,6 @@ struct App {
     refresh_after_command: bool,
     pending_command_status: Option<&'static str>,
     hit: ui::HitAreas,
-}
-
-struct PaneResize {
-    pane: usize,
-    start: Position,
-    original: Workspace,
-    mode: ResizeMode,
-    moved: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -254,7 +246,7 @@ impl App {
             traffic_manual: false,
             traffic_scope: None,
             pane_move: None,
-            pane_resize: None,
+            resize_origin: None,
             completion: completion::Cycle::default(),
             camera: None,
             canvas_drag: None,
@@ -795,7 +787,6 @@ impl App {
             self.select_scope(target.scope, None);
         }
         self.select_node(target.node);
-        self.workspace.show_inspector();
         self.reveal_diagram = reveal;
     }
 
@@ -1007,7 +998,67 @@ impl App {
             .iter()
             .position(|view| *view == self.workspace.views[pane])
             .unwrap_or(0);
-        self.mode = Mode::PanePicker { pane, item };
+        self.mode = Mode::PanePicker {
+            pane,
+            item,
+            add: false,
+        };
+    }
+
+    fn open_add_pane(&mut self, pane: usize) {
+        if self.workspace.missing().is_empty() {
+            self.toast("All views are already open");
+        } else {
+            self.mode = Mode::PanePicker {
+                pane,
+                item: 0,
+                add: true,
+            };
+        }
+    }
+
+    fn pane_choices(&self, add: bool) -> Vec<View> {
+        if add {
+            self.workspace.missing()
+        } else {
+            View::ALL.to_vec()
+        }
+    }
+
+    fn choose_pane(&mut self, pane: usize, item: usize, add: bool) {
+        if let Some(view) = self.pane_choices(add).get(item).copied() {
+            if add {
+                self.workspace
+                    .add_beside(pane, view, self.hit.pane_frames[pane]);
+            } else {
+                self.workspace.set_view(pane, view);
+            }
+        }
+    }
+
+    fn pane_drop(&self, source: usize, pointer: Position) -> Option<(Dock, Option<Workspace>)> {
+        let target = self
+            .hit
+            .pane_frames
+            .iter()
+            .position(|area| area.contains(pointer))?;
+        if source == target {
+            return None;
+        }
+        let dock = Dock::at(self.hit.pane_frames[target], pointer);
+        Some((
+            dock,
+            self.workspace
+                .docked(source, target, dock, self.hit.workspace),
+        ))
+    }
+
+    fn cancel_pane_drag(&mut self) {
+        self.pane_move = None;
+        if let Some(original) = self.resize_origin.take() {
+            self.workspace = original;
+        }
+        self.workspace.dragging = None;
     }
 
     fn focus_browser(&mut self) {
@@ -1061,6 +1112,10 @@ impl App {
                 return false;
             }
         }
+        if k.code == KeyCode::Esc && (self.pane_move.is_some() || self.resize_origin.is_some()) {
+            self.cancel_pane_drag();
+            return false;
+        }
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         if !matches!(k.code, KeyCode::Tab | KeyCode::Char(' ') | KeyCode::Null) {
             self.completion.reset();
@@ -1088,9 +1143,10 @@ impl App {
                 KeyCode::Char('p') => self.open_pane_picker(self.workspace.focused),
                 KeyCode::Char('L') => self.mode = Mode::LayoutPicker { cursor: 0 },
                 KeyCode::Char('P') if k.kind == KeyEventKind::Press => {
-                    self.workspace.insert_after(self.workspace.last())
+                    self.open_add_pane(self.workspace.focused)
                 }
                 KeyCode::Char('X') => self.workspace.close(self.workspace.focused),
+                KeyCode::Char('Z') => self.workspace.zoomed = !self.workspace.zoomed,
                 KeyCode::Char('C') => {
                     self.mode = Mode::Theme {
                         role: 0,
@@ -1115,11 +1171,20 @@ impl App {
                 KeyCode::Tab | KeyCode::BackTab => {
                     self.workspace.focus_next(k.code == KeyCode::BackTab)
                 }
-                KeyCode::Left if k.modifiers.contains(KeyModifiers::ALT) => {
-                    self.workspace.resize_by(self.hit.workspace, -5)
-                }
-                KeyCode::Right if k.modifiers.contains(KeyModifiers::ALT) => {
-                    self.workspace.resize_by(self.hit.workspace, 5)
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                    if k.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    let axis = if matches!(k.code, KeyCode::Left | KeyCode::Right) {
+                        Axis::Columns
+                    } else {
+                        Axis::Rows
+                    };
+                    let delta = if matches!(k.code, KeyCode::Left | KeyCode::Up) {
+                        -3
+                    } else {
+                        3
+                    };
+                    self.workspace.resize_by(self.hit.workspace, axis, delta);
                 }
                 KeyCode::Up => self.move_selection(-1),
                 KeyCode::Down => self.move_selection(1),
@@ -1313,20 +1378,25 @@ impl App {
                 }
                 self.mode = Mode::Export { path, choice };
             }
-            Mode::PanePicker { pane, mut item } => {
+            Mode::PanePicker {
+                pane,
+                mut item,
+                add,
+            } => {
+                let count = self.pane_choices(add).len();
                 match k.code {
                     KeyCode::Esc => return false,
                     KeyCode::Enter if k.kind == KeyEventKind::Press => {
-                        self.workspace.set_view(pane, View::ALL[item]);
+                        self.choose_pane(pane, item, add);
                         return false;
                     }
-                    KeyCode::Up => item = step(item, -1, View::ALL.len()),
-                    KeyCode::Down => item = step(item, 1, View::ALL.len()),
+                    KeyCode::Up => item = step(item, -1, count),
+                    KeyCode::Down => item = step(item, 1, count),
                     KeyCode::Home => item = 0,
-                    KeyCode::End => item = View::ALL.len() - 1,
+                    KeyCode::End => item = count.saturating_sub(1),
                     _ => {}
                 }
-                self.mode = Mode::PanePicker { pane, item };
+                self.mode = Mode::PanePicker { pane, item, add };
             }
             Mode::NamespacePicker { topology } => match k.code {
                 KeyCode::Esc => {}
@@ -1355,8 +1425,10 @@ impl App {
                     KeyCode::Esc | KeyCode::Char('?') => return false,
                     KeyCode::Up => -1,
                     KeyCode::Down => 1,
-                    KeyCode::PageUp => -8,
-                    KeyCode::PageDown => 8,
+                    KeyCode::PageUp => -i32::from(self.hit.shortcuts_page),
+                    KeyCode::PageDown => i32::from(self.hit.shortcuts_page),
+                    KeyCode::Home => i32::MIN,
+                    KeyCode::End => i32::MAX,
                     _ => 0,
                 };
                 self.mode = Mode::Shortcuts {
@@ -1653,8 +1725,7 @@ impl App {
         if let Some(preset) = Preset::ALL.get(index) {
             self.workspace.apply_preset(*preset);
         } else if index == Preset::ALL.len() {
-            self.workspace.resize_mode = self.workspace.resize_mode.other();
-            self.toast(format!("Resize: {}", self.workspace.resize_mode.label()));
+            self.workspace.zoomed = !self.workspace.zoomed;
         }
     }
 
@@ -1765,32 +1836,6 @@ impl App {
             _ => 0,
         };
         let point = Position::new(m.column, m.row);
-        if let Some(mut resize) = self.pane_resize.take() {
-            match m.kind {
-                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
-                    let delta = i32::from(point.x) - i32::from(resize.start.x);
-                    resize.moved |= delta != 0;
-                    let released = matches!(m.kind, MouseEventKind::Up(_));
-                    if resize.moved {
-                        self.workspace = resize.original.clone();
-                        self.workspace.resize_edge(
-                            self.hit.workspace,
-                            resize.pane,
-                            delta,
-                            resize.mode,
-                        );
-                    } else if released && point == resize.start {
-                        self.workspace.insert_after(resize.pane);
-                    }
-                    if !released {
-                        self.pane_resize = Some(resize);
-                    }
-                    return;
-                }
-                MouseEventKind::Down(_) => {}
-                _ => self.pane_resize = Some(resize),
-            }
-        }
         if let Some((pane, start, preview)) = self.pane_move {
             match m.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
@@ -1801,14 +1846,12 @@ impl App {
                     self.pane_move = None;
                     if preview.is_none() && point == start {
                         self.open_pane_picker(pane);
-                    } else if let Some(target) = self
-                        .hit
-                        .pane_frames
-                        .iter()
-                        .position(|bounds| bounds.contains(point))
-                    {
-                        self.workspace
-                            .dock(pane, target, self.hit.pane_frames[target], point);
+                    } else if let Some((_, next)) = self.pane_drop(pane, point) {
+                        if let Some(next) = next {
+                            self.workspace = next;
+                        } else {
+                            self.toast("That drop needs more room");
+                        }
                     }
                     return;
                 }
@@ -1827,6 +1870,7 @@ impl App {
                 self.workspace.resize_at(self.hit.workspace, divider, point);
                 if m.kind == MouseEventKind::Up(MouseButton::Left) {
                     self.workspace.dragging = None;
+                    self.resize_origin = None;
                 }
                 return;
             }
@@ -1890,18 +1934,7 @@ impl App {
                     .iter()
                     .position(|bounds| down && bounds.contains(point))
                 {
-                    let mode = if m.modifiers.contains(KeyModifiers::SHIFT) {
-                        self.workspace.resize_mode.other()
-                    } else {
-                        self.workspace.resize_mode
-                    };
-                    self.pane_resize = Some(PaneResize {
-                        pane,
-                        start: point,
-                        original: self.workspace.clone(),
-                        mode,
-                        moved: false,
-                    });
+                    self.open_add_pane(pane);
                 } else if down && self.hit.traffic_scope.contains(point) {
                     self.open_traffic_scope();
                 } else if down && self.hit.traffic_source.contains(point) {
@@ -1915,6 +1948,7 @@ impl App {
                     .iter()
                     .position(|bounds| down && bounds.contains(point))
                 {
+                    self.resize_origin = Some(self.workspace.clone());
                     self.workspace.dragging = Some(divider);
                 } else if let Some(pane) = self
                     .hit
@@ -1934,7 +1968,9 @@ impl App {
             }
             Mode::LayoutPicker { cursor } => {
                 if down && self.hit.popup_rows.contains(point) {
-                    self.select_layout_option(usize::from(point.y - self.hit.popup_rows.y));
+                    self.select_layout_option(
+                        self.hit.layout_first + usize::from(point.y - self.hit.popup_rows.y),
+                    );
                 } else if !down {
                     self.mode = Mode::LayoutPicker {
                         cursor: step(cursor, wheel, Preset::ALL.len() + 1),
@@ -1983,12 +2019,10 @@ impl App {
                 }
                 self.mode = Mode::Theme { role, channel };
             }
-            Mode::PanePicker { pane, item } => {
+            Mode::PanePicker { pane, item, add } => {
                 if down && self.hit.popup_rows.contains(point) {
                     let index = usize::from(m.row - self.hit.popup_rows.y);
-                    if let Some(view) = View::ALL.get(index) {
-                        self.workspace.set_view(pane, *view);
-                    }
+                    self.choose_pane(pane, index, add);
                 } else if let Some(other) = self
                     .hit
                     .pane_titles
@@ -1999,9 +2033,11 @@ impl App {
                         self.open_pane_picker(other);
                     }
                 } else if !down {
+                    let count = self.pane_choices(add).len();
                     self.mode = Mode::PanePicker {
                         pane,
-                        item: step(item, wheel, View::ALL.len()),
+                        item: step(item, wheel, count),
+                        add,
                     };
                 }
             }
@@ -2298,6 +2334,11 @@ fn main() -> io::Result<()> {
     };
     let mut app = App::new(initial, demo, initial_scope, Worker::start());
     if !demo {
+        match Workspace::load() {
+            Ok(workspace) => app.workspace = workspace,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => app.toast(format!("Layout could not be loaded: {error}")),
+        }
         app.watch = Some(NetworkWatch::new());
         if !no_journal {
             app.packet_journal.enable();
@@ -2322,7 +2363,17 @@ fn main() -> io::Result<()> {
 fn terminal_loop(app: &mut App) -> io::Result<()> {
     let _mode = TerminalMode::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut saved = app.workspace.saved();
     loop {
+        if !app.demo && app.resize_origin.is_none() {
+            let layout = app.workspace.saved();
+            if layout != saved {
+                if let Err(error) = layout.save() {
+                    app.toast(format!("Layout could not be saved: {error}"));
+                }
+                saved = layout;
+            }
+        }
         app.poll();
         terminal.draw(|frame| ui::ui(frame, app))?;
         if !event::poll(Duration::from_millis(100))? {
@@ -2332,6 +2383,10 @@ fn terminal_loop(app: &mut App) -> io::Result<()> {
             Event::Key(key) if app.key(key) => return Ok(()),
             Event::Mouse(mouse) => app.mouse(mouse),
             Event::Paste(text) => app.paste(&text),
+            Event::Resize(_, _) => {
+                app.cancel_pane_drag();
+                app.canvas_drag = None;
+            }
             _ => {}
         }
     }
