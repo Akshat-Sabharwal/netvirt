@@ -1,5 +1,6 @@
 mod action_ui;
 mod actions;
+mod completion;
 mod diagram;
 mod explorer;
 mod export;
@@ -164,6 +165,7 @@ struct App {
     packet_browser: packet_ui::Browser,
     packet_journal: packet_journal::Journal,
     journal_browser: packet_ui::Browser,
+    completion: completion::Cycle,
     camera: Option<diagram::Camera>,
     canvas_drag: Option<CanvasDrag>,
     reveal_diagram: bool,
@@ -235,6 +237,7 @@ impl App {
             packet_browser: packet_ui::Browser::default(),
             packet_journal: packet_journal::Journal::default(),
             journal_browser: packet_ui::Browser::journal(),
+            completion: completion::Cycle::default(),
             camera: None,
             canvas_drag: None,
             reveal_diagram: true,
@@ -1009,6 +1012,9 @@ impl App {
             return true;
         }
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
+        if !matches!(k.code, KeyCode::Tab | KeyCode::Char(' ') | KeyCode::Null) {
+            self.completion.reset();
+        }
         let verb = match k.code {
             KeyCode::Char(key) if k.kind == KeyEventKind::Press && k.modifiers.is_empty() => {
                 Verb::ALL.into_iter().find(|verb| verb.shortcut() == key)
@@ -1141,7 +1147,10 @@ impl App {
                 _ => {}
             },
             Mode::Packets => {
-                match self.packet_browser.key(k, &self.packets, None) {
+                match self
+                    .packet_browser
+                    .key(k, &self.packets, None, &self.snapshot.scopes)
+                {
                     packet_ui::Request::Close => return false,
                     packet_ui::Request::Toggle => self.toggle_packet_capture(),
                     packet_ui::Request::Saved(path) => self.toast(format!("Exported to {path}")),
@@ -1151,7 +1160,12 @@ impl App {
             }
             Mode::PacketJournal => {
                 let journal = &self.packet_journal;
-                match self.journal_browser.key(k, &journal.recent, Some(journal)) {
+                match self.journal_browser.key(
+                    k,
+                    &journal.recent,
+                    Some(journal),
+                    &self.snapshot.scopes,
+                ) {
                     packet_ui::Request::Close => return false,
                     packet_ui::Request::Toggle if self.demo => {
                         self.journal_browser.message =
@@ -1221,6 +1235,12 @@ impl App {
                 match k.code {
                     KeyCode::Esc => return false,
                     KeyCode::Tab => choice = (choice + 1) % 4,
+                    KeyCode::Char(' ') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.completion.apply(&mut path, completion::paths);
+                    }
+                    KeyCode::Null => {
+                        self.completion.apply(&mut path, completion::paths);
+                    }
                     KeyCode::Backspace => {
                         path.pop();
                     }
@@ -1333,6 +1353,17 @@ impl App {
             }
             Mode::Command(mut s) => {
                 match k.code {
+                    KeyCode::Tab => {
+                        let scoped: Vec<_> = self
+                            .snapshot
+                            .scopes
+                            .iter()
+                            .filter(|scope| self.canvas_focus.contains(scope))
+                            .collect();
+                        self.completion.apply(&mut s, |text| {
+                            completion::native(text, &self.snapshot.scopes[self.ns], &scoped)
+                        });
+                    }
                     KeyCode::Esc => return false,
                     KeyCode::Backspace => {
                         s.pop();
@@ -1641,6 +1672,7 @@ impl App {
                         event::KeyEvent::new(code, KeyModifiers::NONE),
                         &self.packets,
                         None,
+                        &self.snapshot.scopes,
                     );
                 }
                 self.mode = Mode::Packets;
@@ -1656,6 +1688,7 @@ impl App {
                         event::KeyEvent::new(code, KeyModifiers::NONE),
                         &self.packet_journal.recent,
                         Some(&self.packet_journal),
+                        &self.snapshot.scopes,
                     );
                 }
                 self.mode = Mode::PacketJournal;

@@ -1,3 +1,4 @@
+use crate::completion::{self, Candidate};
 use crate::{
     actions::{Action, Form, Input, Operation, Resource, Verb, OPERATIONS},
     center,
@@ -26,6 +27,7 @@ pub(super) struct Wizard {
     namespace_prefix: Option<String>,
     scope_filter: Option<crate::CanvasFocus>,
     all_links: bool,
+    completion: completion::Cycle,
 }
 
 pub(super) enum Next {
@@ -54,6 +56,7 @@ impl Wizard {
             namespace_prefix: None,
             scope_filter: None,
             all_links: false,
+            completion: completion::Cycle::default(),
         }
     }
 
@@ -147,6 +150,7 @@ impl Wizard {
     }
 
     fn back(&mut self) -> Next {
+        self.completion.reset();
         (self.stage, self.cursor) = match &self.stage {
             Stage::Resources(_) => return Next::Close,
             Stage::Operations(verb, resource) => (
@@ -200,6 +204,20 @@ impl Wizard {
         }
         if let Stage::Options(form) = &mut self.stage {
             let length = form.fields.len();
+            let explicit = key.code == KeyCode::Null
+                || (key.code == KeyCode::Char(' ')
+                    && key.modifiers.contains(KeyModifiers::CONTROL));
+            if explicit || key.code == KeyCode::Tab {
+                let suggestions = form_suggestions(form, scope, scopes, explicit);
+                if let Some(value) = form.values.get_mut(form.field) {
+                    if (explicit || !suggestions.is_empty())
+                        && self.completion.apply(value, |_| suggestions)
+                    {
+                        return Next::Stay;
+                    }
+                }
+            }
+            self.completion.reset();
             match key.code {
                 KeyCode::Down | KeyCode::Tab => form.field = step(form.field, 1, length),
                 KeyCode::Up | KeyCode::BackTab => form.field = step(form.field, -1, length),
@@ -318,6 +336,86 @@ impl Wizard {
     }
 }
 
+fn form_suggestions(
+    form: &Form,
+    scope: &Scope,
+    scopes: &[&Scope],
+    explicit: bool,
+) -> Vec<Candidate> {
+    let Some(field) = form.fields.get(form.field) else {
+        return Vec::new();
+    };
+    let prefix = &form.values[form.field];
+    if !explicit && prefix.is_empty() {
+        return Vec::new();
+    }
+    let namespace = form
+        .fields
+        .iter()
+        .zip(&form.values)
+        .filter(|(field, _)| matches!(field.input, Input::Interface | Input::Bridge))
+        .find_map(|(_, value)| {
+            value
+                .rsplit_once("::")
+                .and_then(|(name, _)| scopes.iter().copied().find(|scope| scope.name == name))
+        })
+        .unwrap_or(scope);
+    let choices = form.choices_in(scope, scopes);
+    if !choices.is_empty() {
+        let exact = choices.iter().any(|(value, _)| value == prefix);
+        if exact && !explicit {
+            return Vec::new();
+        }
+        return choices
+            .into_iter()
+            .filter(|(value, label)| {
+                exact || value.starts_with(prefix) || label.starts_with(prefix)
+            })
+            .map(|(value, label)| Candidate { value, label })
+            .collect();
+    }
+    let scoped = || std::iter::once(namespace);
+    let values = match field.label {
+        "CIDR address" if form.action == Action::DeleteAddress => {
+            let device = form.values[1]
+                .rsplit_once("::")
+                .map_or(form.values[1].as_str(), |(_, link)| link);
+            namespace
+                .links
+                .iter()
+                .filter(|link| device.is_empty() || link.name == device)
+                .flat_map(|link| link.addresses.iter().cloned())
+                .collect()
+        }
+        "Gateway · optional" => namespace
+            .routes
+            .iter()
+            .filter_map(|route| route["gateway"].as_str().map(str::to_owned))
+            .collect(),
+        "Source · optional" => completion::addresses(scoped(), false),
+        "Table" | "Table · optional" => completion::routing_tables(scoped()),
+        "Source selector" | "Destination selector" => {
+            let mut addresses = completion::addresses(scoped(), true);
+            addresses.push("all".into());
+            addresses
+        }
+        "Destination" if matches!(form.action, Action::Ping | Action::RouteLookup) => {
+            completion::addresses(scopes.iter().copied(), false)
+        }
+        "Destination" => {
+            let mut routes: Vec<_> = namespace
+                .routes
+                .iter()
+                .filter_map(|route| route["dst"].as_str().map(str::to_owned))
+                .collect();
+            routes.push("default".into());
+            routes
+        }
+        _ => Vec::new(),
+    };
+    completion::candidates(prefix, values, str::to_owned)
+}
+
 fn cycle(form: &mut Form, scope: &Scope, scopes: &[&Scope], direction: i32) {
     let choices = form.choices_in(scope, scopes);
     if choices.is_empty() {
@@ -414,12 +512,18 @@ pub(super) fn render(
         .wrap(Wrap { trim: true })
         .style(theme::MUTED);
     let context_height = context.line_count(content_width).clamp(1, 2) as u16;
-    let hint = if let Some((_, Some(error), _)) = &preview {
+    let suggestions = match &wizard.stage {
+        Stage::Options(form) => completion::hint(&form_suggestions(form, scope, scopes, false)),
+        _ => None,
+    };
+    let hint = if let Some(hint) = suggestions {
+        Some(Line::styled(hint, theme::MUTED))
+    } else if let Some((_, Some(error), _)) = &preview {
         Some(Line::styled(error, Style::default().fg(theme::ERROR)))
     } else if matches!(&wizard.stage, Stage::Options(form) if form.fields.len() > 1 || !form.choices_in(scope, scopes).is_empty())
     {
         Some(Line::styled(
-            "Tab moves · ← / → changes a choice",
+            "Tab completes or moves · Ctrl-Space shows values · ← / → changes a choice",
             theme::MUTED,
         ))
     } else {

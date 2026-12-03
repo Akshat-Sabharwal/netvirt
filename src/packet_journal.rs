@@ -125,6 +125,12 @@ impl Journal {
         }
     }
 
+    pub fn includes_scope(&self, scope: &Scope) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|(view, _)| view.contains(scope))
+    }
+
     pub fn queue_dropped(&self) -> u64 {
         self.losses.load(Ordering::Relaxed)
     }

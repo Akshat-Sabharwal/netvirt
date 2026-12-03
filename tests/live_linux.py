@@ -217,6 +217,13 @@ def workspace(container):
             terminal.expect("Topology ▾", "─ veth", "┄ bridge", "Inspector ▾")
             terminal.click("[● b0")
             terminal.expect("Addresses", "192.0.2.2/24", "fd00::2/64")
+            terminal.keys(":")
+            for prefix in ("ip li", "sho", "de", "b0"):
+                terminal.text(prefix)
+                terminal.keys("Tab")
+            terminal.expect("$ ip -n beta link show dev b0")
+            terminal.escape()
+            print("PASS native completion uses the selected namespace's interface")
             tcpdump_available = bool(host("sh", "-c", "command -v tcpdump || true").strip())
             if tcpdump_available:
                 terminal.keys("F7")
@@ -225,7 +232,10 @@ def workspace(container):
                 ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
                 terminal.expect("OUT ICMP", "IN ICMP")
                 terminal.keys("/", "C-u")
-                terminal.text("observed=beta/b0 type=ICMP direction=out")
+                for prefix in ("obs", "beta/b", "typ", "icm", "direc", "ou"):
+                    terminal.text(prefix)
+                    terminal.keys("Tab")
+                terminal.expect("observed=beta/b0 type=ICMP direction=out")
                 terminal.keys("Enter", "F4", "C-u")
                 journal_export = "/tmp/vis-virt-net-journal.json"
                 terminal.text(journal_export)

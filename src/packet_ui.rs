@@ -1,5 +1,8 @@
 use crate::{
-    center, export,
+    center,
+    completion::{self, Candidate},
+    export,
+    model::Scope,
     packet::{Direction, Endpoint, History, Packet},
     packet_journal::Journal,
     theme, ui,
@@ -64,6 +67,7 @@ pub(super) struct Browser {
     page: Option<usize>,
     frozen: Option<u64>,
     bytes_only: bool,
+    completion: completion::Cycle,
     pub(super) message: String,
 }
 
@@ -78,6 +82,7 @@ impl Default for Browser {
             page: None,
             frozen: None,
             bytes_only: false,
+            completion: completion::Cycle::default(),
             message: String::new(),
         }
     }
@@ -302,7 +307,27 @@ impl Browser {
         }
     }
 
-    pub fn key(&mut self, key: KeyEvent, history: &History, journal: Option<&Journal>) -> Request {
+    pub fn key(
+        &mut self,
+        key: KeyEvent,
+        history: &History,
+        journal: Option<&Journal>,
+        scopes: &[Scope],
+    ) -> Request {
+        match (&self.field, key.code) {
+            (Field::Filter, KeyCode::Tab) => {
+                self.completion.apply(&mut self.filter, |input| {
+                    filter_candidates(input, history, journal, scopes)
+                });
+                self.message.clear();
+                return Request::Stay;
+            }
+            (Field::Path, KeyCode::Tab) => {
+                self.completion.apply(&mut self.path, completion::paths);
+                return Request::Stay;
+            }
+            _ => self.completion.reset(),
+        }
         let editing_filter = matches!(self.field, Field::Filter);
         if let Some(input) = self.input() {
             match key.code {
@@ -461,6 +486,102 @@ impl Browser {
     }
 }
 
+fn filter_candidates(
+    input: &str,
+    history: &History,
+    journal: Option<&Journal>,
+    scopes: &[Scope],
+) -> Vec<Candidate> {
+    let (before, token) = completion::token(input);
+    let Some((key, prefix)) = token.split_once('=') else {
+        let keys = [
+            "from=",
+            "to=",
+            "type=",
+            "direction=",
+            "observed=",
+            "after=",
+            "before=",
+        ];
+        return completion::candidates(&token, keys.map(String::from), |key| {
+            format!("{before}{key}")
+        });
+    };
+    let endpoint = |value: &Endpoint| format!("{}/{}", value.namespace, value.interface);
+    let mut values = match key {
+        "direction" => vec!["in".into(), "out".into()],
+        "type" => [
+            "TCP", "UDP", "ICMP", "ICMPv6", "ARP", "IPv4", "IPv6", "VLAN", "ESP", "GRE",
+        ]
+        .map(String::from)
+        .into(),
+        "from" | "to" | "observed" => scopes
+            .iter()
+            .filter(|scope| journal.is_none_or(|journal| journal.includes_scope(scope)))
+            .flat_map(|scope| {
+                let namespace = std::iter::once(scope.name.clone());
+                let interfaces = scope
+                    .links
+                    .iter()
+                    .map(|link| format!("{}/{}", scope.name, link.name));
+                namespace.chain(interfaces)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if matches!(key, "from" | "to") {
+        values.extend(completion::addresses(
+            scopes
+                .iter()
+                .filter(|scope| journal.is_none_or(|journal| journal.includes_scope(scope))),
+            false,
+        ));
+    }
+    for packet in history.packets.iter().rev().take(1024) {
+        let meta = &packet.metadata;
+        let add = match key {
+            "from" => {
+                values.extend(meta.source_ip.iter().chain(&meta.source_mac).cloned());
+                values.extend(meta.source_port.map(|port| port.to_string()));
+                packet.sending_endpoint.as_ref().map(endpoint)
+            }
+            "to" => {
+                values.extend(
+                    meta.destination_ip
+                        .iter()
+                        .chain(&meta.destination_mac)
+                        .cloned(),
+                );
+                values.extend(meta.destination_port.map(|port| port.to_string()));
+                packet.receiving_endpoint.as_ref().map(endpoint)
+            }
+            "observed" => Some(endpoint(&packet.observed)),
+            "type" => Some(meta.protocol.to_string()),
+            "after" | "before" => packet.timestamp_utc.get(..10).map(str::to_owned),
+            _ => None,
+        };
+        values.extend(add);
+    }
+    if matches!(key, "type" | "direction") {
+        let lower = prefix.to_ascii_lowercase();
+        values.retain(|value| value.to_ascii_lowercase().starts_with(&lower));
+        return completion::candidates("", values, |value| format!("{before}{key}={value} "));
+    }
+    let exact = values.iter().any(|value| value == prefix);
+    let replace = |value: &str| format!("{before}{key}={} ", shell_words::quote(value));
+    let mut matches = completion::candidates(prefix, values, replace);
+    if exact {
+        matches.insert(
+            0,
+            Candidate {
+                value: replace(prefix),
+                label: prefix.into(),
+            },
+        );
+    }
+    matches
+}
+
 fn display_end(
     endpoint: Option<&Endpoint>,
     ip: Option<&str>,
@@ -516,6 +637,7 @@ pub(super) fn render(
     browser: &Browser,
     history: &History,
     journal: Option<&Journal>,
+    scopes: &[Scope],
 ) {
     let rect = center(area, 118, area.height.saturating_sub(2));
     frame.render_widget(Clear, rect);
@@ -584,6 +706,22 @@ pub(super) fn render(
         row(2),
     );
     let error = !browser.message.is_empty();
+    let suggestions = matches!(browser.field, Field::Filter)
+        .then(|| {
+            browser
+                .completion
+                .active(&browser.filter)
+                .map(completion::hint)
+                .unwrap_or_else(|| {
+                    completion::hint(&filter_candidates(
+                        &browser.filter,
+                        history,
+                        journal,
+                        scopes,
+                    ))
+                })
+        })
+        .flatten();
     let footer = if error {
         browser.message.as_str()
     } else if let Some(journal) = journal.filter(|j| !j.notice.is_empty()) {
@@ -591,7 +729,9 @@ pub(super) fn render(
     } else if !history.notice.is_empty() {
         &history.notice
     } else if matches!(browser.field, Field::Path) {
-        "Enter saves matching records · Ctrl-U clears the path"
+        "Enter saves matching records · Tab completes the path · Ctrl-U clears"
+    } else if let Some(hint) = &suggestions {
+        hint
     } else {
         "from=  to=  type=  direction=  observed=  after=  before=  (UTC)"
     };
@@ -712,6 +852,22 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completes_filter_keys_values_and_quoted_interfaces() {
+        let history = History::default();
+        let mut snapshot = crate::model::demo();
+        snapshot.scopes[1].name = "lab blue".into();
+        let choices = |input| filter_candidates(input, &history, None, &snapshot.scopes);
+        assert_eq!(choices("typ")[0].value, "type=");
+        assert_eq!(choices("type=icm")[0].value, "type=ICMP ");
+        assert_eq!(
+            choices("type=TCP from='lab blue/eth")[0].value,
+            "type=TCP from='lab blue/eth-blue' "
+        );
+        assert!(Filter::parse(&choices("type=TCP from='lab blue/eth")[0].value).is_ok());
+        assert_eq!(choices("to=10.42.0.2")[0].value, "to=10.42.0.2 ");
+    }
 
     #[test]
     fn filters_validate_utc_dates_and_require_known_fields() {

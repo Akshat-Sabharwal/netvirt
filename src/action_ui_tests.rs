@@ -205,3 +205,38 @@ fn roomy_action_forms_space_fields_help_controls_and_preview() {
     assert_eq!(buffer[(field.x - 4, hits.back.y + 2)].symbol(), " ");
     assert_eq!(buffer[(field.x - 4, hits.back.y + 3)].symbol(), "╭");
 }
+
+#[test]
+fn partial_interface_and_namespace_values_complete_with_tab() {
+    let snapshot = model::demo();
+    let scope = &snapshot.scopes[0];
+    let mut form = Form::new(Action::CreateVeth, scope, "");
+    form.field = 1;
+    let mut wizard = Wizard::new(Verb::Create);
+    wizard.stage = Stage::Options(form);
+    for key in [
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    ] {
+        wizard.key(key, &HitAreas::default(), scope, &snapshot.scopes, "");
+    }
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    wizard.key(tab, &HitAreas::default(), scope, &snapshot.scopes, "");
+    let Stage::Options(form) = &wizard.stage else {
+        panic!("expected form")
+    };
+    assert_eq!(form.values[1], "orange");
+    assert_eq!(form.field, 1);
+    wizard.key(tab, &HitAreas::default(), scope, &snapshot.scopes, "");
+    let Stage::Options(form) = &wizard.stage else {
+        panic!("expected form")
+    };
+    assert_ne!(form.field, 1);
+
+    let mut form = Form::new(Action::AddAddress, scope, "");
+    form.field = 1;
+    form.values[1] = "br-l".into();
+    let choices = form_suggestions(&form, scope, &[scope], false);
+    assert_eq!(choices[0].value, "br-lab");
+}

@@ -265,7 +265,7 @@ fn inspect(scope: &mut Scope) {
 
 // Only global options and ip's first object can select the invocation's namespace.
 // Later words like "netns" may be part of a link operation or literal alias.
-fn ip_options(mut args: &[String]) -> (&[String], bool, bool) {
+pub(super) fn ip_options(mut args: &[String]) -> (&[String], bool, bool) {
     let mut scoped = false;
     let mut dispatches = true;
     while let Some(argument) = args.first().map(String::as_str) {

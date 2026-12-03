@@ -87,15 +87,21 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let s = app.scope();
     match &app.mode {
         Mode::Normal | Mode::Theme { .. } => {}
-        Mode::Packets => {
-            crate::packet_ui::render(f, overlay, &app.packet_browser, &app.packets, None)
-        }
+        Mode::Packets => crate::packet_ui::render(
+            f,
+            overlay,
+            &app.packet_browser,
+            &app.packets,
+            None,
+            &app.snapshot.scopes,
+        ),
         Mode::PacketJournal => crate::packet_ui::render(
             f,
             overlay,
             &app.journal_browser,
             &app.packet_journal.recent,
             Some(&app.packet_journal),
+            &app.snapshot.scopes,
         ),
         Mode::PanePicker { pane, item } => pane_picker(f, app, overlay, *pane, *item),
         Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
@@ -139,7 +145,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                             "Scoped counter activity"
                         ][*choice as usize]
                     )),
-                    Line::raw("Tab: content   Ctrl-U: clear   Enter: export   Esc: cancel"),
+                    Line::raw("Tab: content   Ctrl-Space: path   Ctrl-U: clear   Enter: export"),
                     Line::styled(
                         "Creates a new file; existing files are never replaced.",
                         theme::MUTED,
@@ -150,7 +156,20 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             );
         }
         Mode::Command(cmd) => {
-            let (run, cancel) = native_command(f, overlay, s, cmd);
+            let scopes = app
+                .snapshot
+                .scopes
+                .iter()
+                .filter(|scope| app.canvas_focus.contains(scope))
+                .collect::<Vec<_>>();
+            let candidates = app
+                .completion
+                .active(cmd)
+                .map(crate::completion::hint)
+                .unwrap_or_else(|| {
+                    crate::completion::hint(&crate::completion::native(cmd, s, &scopes))
+                });
+            let (run, cancel) = native_command(f, overlay, s, cmd, candidates);
             app.hit.command_run = run;
             app.hit.command_cancel = cancel;
         }
@@ -641,6 +660,7 @@ fn native_command(
     area: Rect,
     scope: &crate::model::Scope,
     text: &str,
+    suggestions: Option<String>,
 ) -> (Rect, Rect) {
     let resolved = crate::system::command(scope, text);
     let argv = resolved.as_ref().map(shell_words::join);
@@ -651,11 +671,12 @@ fn native_command(
     let available = area.height.saturating_sub(2);
     let content_width = width.saturating_sub(2 + 2 * pad);
     let height = action_ui::preview_height(&line, content_width, available);
-    let hint = match &argv {
-        Err(error) if !text.trim().is_empty() => {
+    let hint = match (&argv, suggestions) {
+        (_, Some(hint)) => Span::styled(hint, theme::MUTED),
+        (Err(error), _) if !text.trim().is_empty() => {
             Span::styled(*error, Style::default().fg(theme::ERROR))
         }
-        _ => Span::styled("ip, bridge, tc, nft, ping, ping6, sysctl", theme::MUTED),
+        _ => Span::styled("Tab completes commands, flags, and names", theme::MUTED),
     };
     let hint = Paragraph::new(Line::from(hint)).wrap(Wrap { trim: true });
     let hint_rows = hint.line_count(content_width).clamp(1, 2) as u16;

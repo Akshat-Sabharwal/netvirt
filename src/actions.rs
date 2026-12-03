@@ -349,7 +349,10 @@ pub enum Input {
 
 impl Input {
     pub fn is_text(self) -> bool {
-        matches!(self, Self::Text | Self::Interface | Self::Bridge)
+        matches!(
+            self,
+            Self::Text | Self::Interface | Self::Bridge | Self::Namespace | Self::NamedNamespace
+        )
     }
 }
 
