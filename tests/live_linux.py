@@ -228,6 +228,7 @@ def workspace(container):
             if tcpdump_available:
                 terminal.keys("F7")
                 terminal.expect("Traffic ▾", "Journal on · 3 namespace listeners")
+                terminal.expect("• beta/b0")
                 sleep(0.4)
                 ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
                 terminal.expect("OUT ICMP", "IN ICMP")
@@ -243,6 +244,7 @@ def workspace(container):
                 terminal.expect(f"Exported to {journal_export}")
                 journal = json.loads(host("cat", journal_export))
                 assert journal["source"] == "scope_journal"
+                assert journal["scope"] == "All" and journal["selection"] == "beta/b0"
                 assert len(journal["packets"]) >= 3
                 assert all(p["link_type"] == 276 and p["observed"] == {"namespace": "beta", "interface": "b0"}
                            and p["direction"] == "out" for p in journal["packets"])

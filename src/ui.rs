@@ -35,6 +35,8 @@ pub(super) struct HitAreas {
     pub pane_titles: [Rect; 4],
     pub pane_frames: [Rect; 4],
     pub pane_add: [Rect; 4],
+    pub pane_close: [Rect; 4],
+    pub layout: Rect,
     pub dividers: Vec<Rect>,
     pub canvas: Rect,
     pub canvas_focus: Rect,
@@ -90,6 +92,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let s = app.scope();
     match &app.mode {
         Mode::Normal | Mode::Theme { .. } => {}
+        Mode::LayoutPicker { cursor } => layout_picker(f, app, overlay, *cursor),
         Mode::TrafficScope { cursor } => traffic_scope_picker(f, app, overlay, *cursor),
         Mode::PanePicker { pane, item } => pane_picker(f, app, overlay, *pane, *item),
         Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
@@ -336,12 +339,63 @@ fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             View::Inspector => draw_inspector(f, app, body),
             View::Traffic => draw_traffic(f, app, body),
         }
-        if app.workspace.can_add() && bounds.width >= 4 && bounds.height >= 3 {
-            let grip = Rect::new(bounds.right() - 1, bounds.y, 1, bounds.height);
+        if bounds.width >= 4 && bounds.height >= 3 {
+            let grip = Rect::new(bounds.right() - 1, bounds.y + 1, 1, bounds.height - 1);
             app.hit.pane_add[index] = grip;
             let marker = Rect::new(grip.x, grip.y + grip.height / 2, 1, 1);
-            f.render_widget(Line::styled("+", theme::FOCUSED), marker);
+            let label = if app.workspace.can_add() { "+" } else { "↔" };
+            f.render_widget(Line::styled(label, theme::FOCUSED), marker);
+            if app.workspace.views.len() > 1 {
+                let close = Rect::new(grip.x, bounds.y, 1, 1);
+                app.hit.pane_close[index] = close;
+                f.render_widget(Line::styled("×", theme::MUTED), close);
+            }
         }
+    }
+    if let Some((source, _, Some(point))) = app.pane_move {
+        if let Some((_, target)) = app
+            .hit
+            .pane_frames
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(index, bounds)| *index != source && bounds.contains(point))
+        {
+            let (preview, label) = crate::workspace::Dock::at(target, point).preview(target);
+            f.render_widget(Block::default().style(theme::SELECTED), preview);
+            f.render_widget(panel(format!(" {label} "), true), preview);
+        }
+    }
+}
+
+fn layout_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, cursor: usize) {
+    use crate::workspace::Preset;
+    let height = Preset::ALL.len() as u16 + 3;
+    let anchor = if app.hit.layout.is_empty() {
+        Rect::new(area.x, area.y, 1, 1)
+    } else {
+        app.hit.layout
+    };
+    let popup = dropdown(area, anchor, 36, height);
+    let panel = panel(" Layout ", true).padding(Padding::horizontal(1));
+    let rows = panel.inner(popup);
+    app.hit.popup_rows = rows;
+    f.render_widget(Clear, popup);
+    f.render_widget(panel, popup);
+    let resize = format!("Resize: {}", app.workspace.resize_mode.label());
+    for index in 0..(Preset::ALL.len() + 1).min(usize::from(rows.height)) {
+        let label = if let Some(preset) = Preset::ALL.get(index) {
+            preset.label()
+        } else {
+            &resize
+        };
+        let row = Rect::new(rows.x, rows.y + index as u16, rows.width, 1);
+        let style = if cursor == index {
+            theme::SELECTED
+        } else {
+            Style::default()
+        };
+        f.render_widget(Line::styled(label, style), row);
     }
 }
 
@@ -372,6 +426,17 @@ fn draw_traffic(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     };
     app.hit.traffic_source = toolbar_item(f, area, &mut x, source, theme::HEADING);
     app.hit.traffic_export = toolbar_item(f, area, &mut x, "Export", theme::HEADING);
+    if !app.traffic_manual {
+        if let Some(component) = app.traffic_component() {
+            toolbar_item(
+                f,
+                area,
+                &mut x,
+                &format!("  • {}", component.label()),
+                theme::FOCUSED,
+            );
+        }
+    }
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     let (browser, history, journal) = if app.traffic_manual {
         (&app.packet_browser, &app.packets, None)
@@ -844,6 +909,7 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     );
     app.hit.export = toolbar_item(f, area, &mut x, " Export ", Style::default());
     app.hit.output = toolbar_item(f, area, &mut x, " Output ", Style::default());
+    app.hit.layout = toolbar_item(f, area, &mut x, " Layout ▾ ", theme::HEADING);
     if area.height > 1 {
         f.render_widget(
             Block::default()
@@ -1026,6 +1092,7 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             ("n, t", "Pick a namespace or open the tour"),
             ("Enter", "Focus a frame, follow a peer, or open a branch"),
             ("Tab, p, P, X", "Focus, choose, add, or close a pane"),
+            ("L", "Choose a pane layout or resize mode"),
             ("Alt-←, Alt-→", "Resize panes"),
             ("1, 2, 3, 4", "Namespace, routes, rules, output"),
         ],

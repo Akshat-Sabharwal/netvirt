@@ -275,6 +275,10 @@ fn sort_records(records: &mut [&Packet], sort: Sort) {
 struct Document<'a> {
     format_version: u8,
     source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<String>,
     filter: &'a str,
     sort: Sort,
     evicted: u64,
@@ -476,6 +480,8 @@ impl Browser {
                 } else {
                     "manual_capture"
                 },
+                scope: journal.map(Journal::scope_label),
+                selection: journal.and_then(Journal::component_label),
                 filter: &self.filter,
                 sort: self.sort,
                 evicted: if journal.is_some() {

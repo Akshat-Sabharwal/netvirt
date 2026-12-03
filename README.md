@@ -37,7 +37,9 @@ Press `e` or click **Export** to save JSON. The default path is `network-export.
 
 **Network Explorer** is the expandable list of interfaces, routes, and policy rules for the active namespace. Use `←` and `→` to collapse or expand a section and `Enter` to follow a peer or route to its interface. Press `j` to toggle raw JSON in Inspector. Interface state is green for `UP`, red for `DOWN`, and neutral when undetermined. IP addresses and prefixes are cyan, gateways (`via`) are magenta, and interface fields such as `dev` are blue.
 
-Click a pane title or press `p` to choose its view. Click the **+** handle along a pane’s right border to insert another pane beside it. Narrow panes stack automatically. Drag a title onto the center of another pane to swap them, or drop it near an edge to dock it on that side. Drag the divider to resize either split direction. `Tab` changes focus, `P` adds a pane, and `X` closes the focused pane.
+Click a pane title or press `p` to choose its view. Click **+** on a pane’s right border to add a pane, or **×** in its top right corner to close it. Drag a title over another pane to preview the drop. Release in the center to swap panes, or near an edge to dock on that side. **Layout** (`L`) offers Default, Side by side, Stacked, and Grid.
+
+Drag a pane’s right border to resize its width. In **Reflow neighbors** mode, the other columns share the width change. In **This pane only** mode, shrinking leaves a gap and growing uses that space, with other panes fixed. `Shift` while dragging temporarily switches modes. Vertical and horizontal split dividers remain resizable. `Tab` changes focus, `P` adds a pane, and `X` closes the focused pane.
 
 Namespace registry changes and kernel notifications for links, addresses, routes, and rules trigger a background inventory refresh. A roughly one-second poll covers changes without a notification. `r` requests a refresh. `q` or `Ctrl-C` quits.
 
@@ -53,7 +55,7 @@ Use **Create** for namespaces, bridges, veth pairs, dummy links, and VLAN interf
 
 ## Packet capture and history
 
-**Traffic** (`F7`) opens the scope journal beside the network views. Recording follows the topology scope by default, including descendants or all namespaces when Topology shows All. Use **Scope** or `g` inside Traffic to override it. Choose **Follow topology** to link the scopes again. Moving between scopes changes what is recorded, and past entries stay in the journal.
+**Traffic** (`F7`) opens the scope journal beside the network views. Recording follows the topology scope by default, including descendants or all namespaces when Topology shows All. Use **Scope** or `g` inside Traffic to override it, or choose **Follow topology** to link the scopes again. Selecting a component narrows the journal view and export to that component within the scope. Click empty topology space to return to the full scope. Recording continues across the scope as you change selection.
 
 - The append-only journal is stored at `/var/lib/vis-virt-net/packet-journal.jsonl`. It survives app restarts. It pauses at 64 MiB and preserves the existing file. To resume after it fills, move or archive the file, then reopen the app or press `F2` in the journal.
 - Use `/`, `F3`, and `F4` in the journal to filter, sort, and export. The browser keeps a recent window of matching records, while export checks the full saved journal for that scope, including past entries from descendants that have since disappeared.

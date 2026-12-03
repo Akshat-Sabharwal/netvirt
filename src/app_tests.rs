@@ -501,6 +501,9 @@ fn a_dragged_pane_docks_above_another_and_resizes_independently() {
         to,
         MouseEventKind::Drag(MouseButton::Left),
     );
+    assert!(frame(&mut fixture.app, 160, 43)
+        .join("\n")
+        .contains("Dock above"));
     mouse(&mut fixture.app, to, MouseEventKind::Up(MouseButton::Left));
     frame(&mut fixture.app, 160, 43);
     let moved = fixture.app.hit.pane_frames[fixture.app.workspace.focused];
@@ -530,6 +533,56 @@ fn a_dragged_pane_docks_above_another_and_resizes_independently() {
 }
 
 #[test]
+fn pane_close_is_clickable_and_right_edge_supports_both_resize_modes() {
+    let mut fixture = Fixture::new();
+    fixture.key(KeyCode::Char('P'));
+    fixture.key(KeyCode::Char('L'));
+    assert!(frame(&mut fixture.app, 160, 40)
+        .join("\n")
+        .contains("Resize: Reflow neighbors"));
+    fixture.key(KeyCode::Down);
+    fixture.key(KeyCode::Enter);
+    frame(&mut fixture.app, 160, 40);
+    let baseline = fixture.app.hit.pane_frames;
+    let grip = fixture.app.hit.pane_add[0];
+    let start = Position::new(grip.x, grip.y + 1);
+    let end = Position::new(start.x - 11, start.y);
+    for (point, kind) in [
+        (start, MouseEventKind::Down(MouseButton::Left)),
+        (end, MouseEventKind::Drag(MouseButton::Left)),
+        (end, MouseEventKind::Up(MouseButton::Left)),
+    ] {
+        mouse_with_modifiers(&mut fixture.app, point, kind, KeyModifiers::SHIFT);
+    }
+    frame(&mut fixture.app, 160, 40);
+    let independent = fixture.app.hit.pane_frames;
+    assert_eq!(independent[0].width, baseline[0].width - 11);
+    assert_eq!(&independent[1..3], &baseline[1..3]);
+
+    let grip = fixture.app.hit.pane_add[0];
+    let start = Position::new(grip.x, grip.y + 1);
+    let end = Position::new(start.x + 24, start.y);
+    for (point, kind) in [
+        (start, MouseEventKind::Down(MouseButton::Left)),
+        (end, MouseEventKind::Drag(MouseButton::Left)),
+        (end, MouseEventKind::Up(MouseButton::Left)),
+    ] {
+        mouse(&mut fixture.app, point, kind);
+    }
+    frame(&mut fixture.app, 160, 40);
+    let pushed = fixture.app.hit.pane_frames;
+    assert!((i32::from(pushed[0].width) - i32::from(independent[0].width) - 24).abs() <= 1);
+    assert!(pushed[1].width < baseline[1].width && pushed[2].width < baseline[2].width);
+    let close = fixture.app.hit.pane_close[2].as_position();
+    click(&mut fixture.app, close, MouseButton::Left);
+    frame(&mut fixture.app, 160, 40);
+    assert_eq!(
+        fixture.app.workspace.views,
+        [View::Topology, View::Inspector]
+    );
+}
+
+#[test]
 fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
     let mut fixture = Fixture::new();
     fixture.app.demo = true;
@@ -556,6 +609,22 @@ fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
     fixture.key(KeyCode::Home);
     fixture.key(KeyCode::Enter);
     assert!(fixture.app.traffic_scope.is_none());
+    assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
+    fixture.app.select_scope(1, Some("eth-blue".into()));
+    assert_eq!(
+        fixture.app.traffic_component().unwrap().label(),
+        "blue/eth-blue"
+    );
+    assert!(frame(&mut fixture.app, 160, 43)
+        .join("\n")
+        .contains("blue/eth-blue"));
+    let canvas = fixture.app.hit.canvas;
+    click(
+        &mut fixture.app,
+        Position::new(canvas.x, canvas.y),
+        MouseButton::Left,
+    );
+    assert!(fixture.app.traffic_component().is_none());
     assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
 }
 

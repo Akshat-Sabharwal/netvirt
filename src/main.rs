@@ -43,7 +43,7 @@ use std::{
 };
 use system::NamespaceChange;
 use watch::NetworkWatch;
-use workspace::{View, Workspace};
+use workspace::{Preset, ResizeMode, View, Workspace};
 
 enum Done {
     Snapshot(Snapshot),
@@ -114,6 +114,7 @@ impl Worker {
 
 enum Mode {
     Normal,
+    LayoutPicker { cursor: usize },
     TrafficScope { cursor: usize },
     Theme { role: usize, channel: usize },
     PanePicker { pane: usize, item: usize },
@@ -146,6 +147,7 @@ struct App {
     ns: usize,
     selected: Node,
     canvas_deselected: bool,
+    traffic_selection: bool,
     explorer: Vec<Row>,
     explorer_scroll: usize,
     collapsed: HashSet<Node>,
@@ -166,7 +168,8 @@ struct App {
     journal_browser: packet_ui::Browser,
     traffic_manual: bool,
     traffic_scope: Option<CanvasFocus>,
-    pane_move: Option<(usize, Position, bool)>,
+    pane_move: Option<(usize, Position, Option<Position>)>,
+    pane_resize: Option<PaneResize>,
     completion: completion::Cycle,
     camera: Option<diagram::Camera>,
     canvas_drag: Option<CanvasDrag>,
@@ -188,6 +191,14 @@ struct App {
     refresh_after_command: bool,
     pending_command_status: Option<&'static str>,
     hit: ui::HitAreas,
+}
+
+struct PaneResize {
+    pane: usize,
+    start: Position,
+    original: Workspace,
+    mode: ResizeMode,
+    moved: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -221,6 +232,7 @@ impl App {
             ns: 0,
             selected: Node::Namespace,
             canvas_deselected: false,
+            traffic_selection: false,
             explorer: Vec::new(),
             explorer_scroll: 0,
             collapsed: default_collapsed(),
@@ -242,6 +254,7 @@ impl App {
             traffic_manual: false,
             traffic_scope: None,
             pane_move: None,
+            pane_resize: None,
             completion: completion::Cycle::default(),
             camera: None,
             canvas_drag: None,
@@ -565,6 +578,7 @@ impl App {
 
     fn select_node(&mut self, node: Node) {
         self.canvas_deselected = false;
+        self.traffic_selection = true;
         self.selected = node;
         self.show_output = false;
         self.scroll = 0;
@@ -585,10 +599,12 @@ impl App {
     }
 
     fn select_scope(&mut self, index: usize, interface: Option<String>) {
+        let selected_interface = interface.is_some();
         self.ns = index;
         self.collapsed = default_collapsed();
         self.explorer_scroll = 0;
         self.select_node(interface.map(Node::Link).unwrap_or(Node::Namespace));
+        self.traffic_selection = selected_interface;
         self.rebuild_explorer();
     }
 
@@ -1070,6 +1086,7 @@ impl App {
                 KeyCode::Char('r') => self.refresh(true),
                 KeyCode::Char('n') => self.open_picker(false),
                 KeyCode::Char('p') => self.open_pane_picker(self.workspace.focused),
+                KeyCode::Char('L') => self.mode = Mode::LayoutPicker { cursor: 0 },
                 KeyCode::Char('P') if k.kind == KeyEventKind::Press => {
                     self.workspace.insert_after(self.workspace.last())
                 }
@@ -1181,6 +1198,21 @@ impl App {
                 KeyCode::Enter if self.workspace.focused_view() != View::Inspector => self.follow(),
                 _ => {}
             },
+            Mode::LayoutPicker { mut cursor } => {
+                match k.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Up => cursor = step(cursor, -1, Preset::ALL.len() + 1),
+                    KeyCode::Down => cursor = step(cursor, 1, Preset::ALL.len() + 1),
+                    KeyCode::Home => cursor = 0,
+                    KeyCode::End => cursor = Preset::ALL.len(),
+                    KeyCode::Enter => {
+                        self.select_layout_option(cursor);
+                        return false;
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::LayoutPicker { cursor };
+            }
             Mode::TrafficScope { mut cursor } => {
                 let choices = self.traffic_scopes();
                 match k.code {
@@ -1477,9 +1509,55 @@ impl App {
 
     fn refresh_journal_view(&mut self, force: bool) {
         let scope = self.journal_scope();
-        if !self.demo && (force || !self.packet_journal.view_matches(&scope)) {
+        let component = self.traffic_component();
+        if !self.demo && (force || !self.packet_journal.view_matches(&scope, component.as_ref())) {
             let filter = self.journal_browser.journal_filter();
-            self.packet_journal.open_view(scope, filter);
+            self.packet_journal.open_view(scope, component, filter);
+        }
+    }
+
+    fn traffic_component(&self) -> Option<packet_journal::Component> {
+        use packet_journal::Component;
+        if self.canvas_deselected || !self.traffic_selection {
+            return None;
+        }
+        let endpoint = |namespace: &str, interface: &str| packet::Endpoint {
+            namespace: namespace.into(),
+            interface: interface.into(),
+        };
+        let namespace = |scope: &Scope| Component::Namespace {
+            name: scope.name.clone(),
+            process: scope.current,
+        };
+        match &self.selected {
+            Node::Link(name) => Some(Component::Interfaces(vec![endpoint(
+                &self.scope().name,
+                name,
+            )])),
+            Node::Connection(edge) => Some(Component::Interfaces(vec![
+                endpoint(&edge.a_scope, &edge.a),
+                endpoint(&edge.b_scope, &edge.b),
+            ])),
+            Node::Route(index) => {
+                let ends: Vec<_> = self
+                    .scope()
+                    .routes
+                    .get(*index)
+                    .into_iter()
+                    .flat_map(routing::devices)
+                    .map(|dev| endpoint(&self.scope().name, dev))
+                    .collect();
+                (!ends.is_empty()).then_some(Component::Interfaces(ends))
+            }
+            Node::Namespace => Some(namespace(self.scope())),
+            Node::OtherNamespace(name) => self
+                .snapshot
+                .scopes
+                .iter()
+                .find(|scope| scope.name == *name)
+                .map(namespace),
+            Node::NamespaceGroup(name) => Some(Component::Group(name.clone())),
+            _ => None,
         }
     }
 
@@ -1569,6 +1647,15 @@ impl App {
             .position(|(scope, _)| scope == &self.traffic_scope)
             .unwrap_or(0);
         self.mode = Mode::TrafficScope { cursor };
+    }
+
+    fn select_layout_option(&mut self, index: usize) {
+        if let Some(preset) = Preset::ALL.get(index) {
+            self.workspace.apply_preset(*preset);
+        } else if index == Preset::ALL.len() {
+            self.workspace.resize_mode = self.workspace.resize_mode.other();
+            self.toast(format!("Resize: {}", self.workspace.resize_mode.label()));
+        }
     }
 
     fn select_traffic_scope(&mut self, index: usize) {
@@ -1678,15 +1765,41 @@ impl App {
             _ => 0,
         };
         let point = Position::new(m.column, m.row);
-        if let Some((pane, start, moved)) = self.pane_move {
+        if let Some(mut resize) = self.pane_resize.take() {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                    let delta = i32::from(point.x) - i32::from(resize.start.x);
+                    resize.moved |= delta != 0;
+                    let released = matches!(m.kind, MouseEventKind::Up(_));
+                    if resize.moved {
+                        self.workspace = resize.original.clone();
+                        self.workspace.resize_edge(
+                            self.hit.workspace,
+                            resize.pane,
+                            delta,
+                            resize.mode,
+                        );
+                    } else if released && point == resize.start {
+                        self.workspace.insert_after(resize.pane);
+                    }
+                    if !released {
+                        self.pane_resize = Some(resize);
+                    }
+                    return;
+                }
+                MouseEventKind::Down(_) => {}
+                _ => self.pane_resize = Some(resize),
+            }
+        }
+        if let Some((pane, start, preview)) = self.pane_move {
             match m.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
-                    self.pane_move = Some((pane, start, moved || point != start));
+                    self.pane_move = Some((pane, start, Some(point)));
                     return;
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
                     self.pane_move = None;
-                    if !moved && point == start {
+                    if preview.is_none() && point == start {
                         self.open_pane_picker(pane);
                     } else if let Some(target) = self
                         .hit
@@ -1732,7 +1845,9 @@ impl App {
         }
         match mode {
             Mode::Normal => {
-                if down && self.hit.config.contains(point) {
+                if down && self.hit.layout.contains(point) {
+                    self.mode = Mode::LayoutPicker { cursor: 0 };
+                } else if down && self.hit.config.contains(point) {
                     self.mode = Mode::Theme {
                         role: 0,
                         channel: 0,
@@ -1764,11 +1879,29 @@ impl App {
                     self.open_output();
                 } else if let Some(pane) = self
                     .hit
+                    .pane_close
+                    .iter()
+                    .position(|bounds| down && bounds.contains(point))
+                {
+                    self.workspace.close(pane);
+                } else if let Some(pane) = self
+                    .hit
                     .pane_add
                     .iter()
                     .position(|bounds| down && bounds.contains(point))
                 {
-                    self.workspace.insert_after(pane);
+                    let mode = if m.modifiers.contains(KeyModifiers::SHIFT) {
+                        self.workspace.resize_mode.other()
+                    } else {
+                        self.workspace.resize_mode
+                    };
+                    self.pane_resize = Some(PaneResize {
+                        pane,
+                        start: point,
+                        original: self.workspace.clone(),
+                        mode,
+                        moved: false,
+                    });
                 } else if down && self.hit.traffic_scope.contains(point) {
                     self.open_traffic_scope();
                 } else if down && self.hit.traffic_source.contains(point) {
@@ -1789,7 +1922,7 @@ impl App {
                     .iter()
                     .position(|area| down && area.contains(point))
                 {
-                    self.pane_move = Some((pane, point, false));
+                    self.pane_move = Some((pane, point, None));
                 } else if let Some(pane) = self
                     .hit
                     .pane_bodies
@@ -1797,6 +1930,15 @@ impl App {
                     .position(|area| area.contains(point))
                 {
                     self.mouse_pane(pane, point, m, down, wheel);
+                }
+            }
+            Mode::LayoutPicker { cursor } => {
+                if down && self.hit.popup_rows.contains(point) {
+                    self.select_layout_option(usize::from(point.y - self.hit.popup_rows.y));
+                } else if !down {
+                    self.mode = Mode::LayoutPicker {
+                        cursor: step(cursor, wheel, Preset::ALL.len() + 1),
+                    };
                 }
             }
             Mode::TrafficScope { cursor } => {

@@ -23,12 +23,62 @@ const PATH: &str = "/var/lib/vis-virt-net/packet-journal.jsonl";
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 type Namespace = (String, bool);
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Component {
+    Namespace { name: String, process: bool },
+    Group(String),
+    Interfaces(Vec<Endpoint>),
+}
+
+impl Component {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Namespace { name, .. } | Self::Group(name) => name.clone(),
+            Self::Interfaces(ends) => ends
+                .iter()
+                .map(|end| format!("{}/{}", end.namespace, end.interface))
+                .collect::<Vec<_>>()
+                .join(" ↔ "),
+        }
+    }
+
+    fn matches(&self, packet: &Packet) -> bool {
+        match self {
+            Self::Namespace { name, process } => {
+                *process == packet.observed_process_namespace
+                    && (*process || *name == packet.observed.namespace)
+            }
+            Self::Group(root) => {
+                !packet.observed_process_namespace
+                    && namespaces::is_child(&packet.observed.namespace, root)
+            }
+            Self::Interfaces(ends) => ends.contains(&packet.observed),
+        }
+    }
+}
+
+struct JournalView {
+    scope: CanvasFocus,
+    component: Option<Component>,
+    filter: Filter,
+}
+
+impl JournalView {
+    fn includes(&self, packet: &Packet) -> bool {
+        matches_scope(&self.scope, packet)
+            && self
+                .component
+                .as_ref()
+                .is_none_or(|item| item.matches(packet))
+    }
+}
+
 pub(super) struct Journal {
     file: Option<File>,
     path: PathBuf,
     enabled: bool,
     size: u64,
-    view: Option<(CanvasFocus, Filter)>,
+    view: Option<JournalView>,
     pub recent: History,
     readers: HashMap<Namespace, Reader>,
     failed: HashSet<Namespace>,
@@ -119,20 +169,26 @@ impl Journal {
     }
 
     pub fn scope_label(&self) -> &str {
-        match self.view.as_ref().map(|(scope, _)| scope) {
+        match self.view.as_ref().map(|view| &view.scope) {
             Some(CanvasFocus::Namespace { name, .. } | CanvasFocus::Group(name)) => name,
             _ => "All",
         }
     }
 
-    pub fn view_matches(&self, scope: &CanvasFocus) -> bool {
-        self.view.as_ref().is_some_and(|(view, _)| view == scope)
+    pub fn component_label(&self) -> Option<String> {
+        self.view.as_ref()?.component.as_ref().map(Component::label)
+    }
+
+    pub fn view_matches(&self, scope: &CanvasFocus, component: Option<&Component>) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|view| &view.scope == scope && view.component.as_ref() == component)
     }
 
     pub fn includes_scope(&self, scope: &Scope) -> bool {
         self.view
             .as_ref()
-            .is_some_and(|(view, _)| view.contains(scope))
+            .is_some_and(|view| view.scope.contains(scope))
     }
 
     pub fn queue_dropped(&self) -> u64 {
@@ -259,33 +315,39 @@ impl Journal {
                 while self.rx.try_recv().is_ok() {}
                 break;
             }
-            if self.view.as_ref().is_some_and(|(view, filter)| {
-                matches_scope(view, &packet) && filter.matches(&packet)
-            }) {
+            if self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.includes(&packet) && view.filter.matches(&packet))
+            {
                 self.recent.remember(packet);
             }
         }
     }
 
-    pub fn open_view(&mut self, focus: CanvasFocus, filter: Filter) {
+    pub fn open_view(&mut self, scope: CanvasFocus, component: Option<Component>, filter: Filter) {
         self.recent = History::default();
-        let path = self.path.clone();
-        if let Err(error) = scan(&path, |packet| {
-            if matches_scope(&focus, &packet) && filter.matches(&packet) {
+        let view = JournalView {
+            scope,
+            component,
+            filter,
+        };
+        if let Err(error) = scan(&self.path, |packet| {
+            if view.includes(&packet) && view.filter.matches(&packet) {
                 self.recent.remember(packet);
             }
         }) {
             self.notice = format!("Cannot read journal: {error}");
         }
-        self.view = Some((focus, filter));
+        self.view = Some(view);
     }
 
     pub fn records(&self, mut emit: impl FnMut(Packet)) -> io::Result<()> {
-        let Some((view, _)) = &self.view else {
+        let Some(view) = &self.view else {
             return Ok(());
         };
         scan(&self.path, |packet| {
-            if matches_scope(view, &packet) {
+            if view.includes(&packet) {
                 emit(packet);
             }
         })
@@ -440,13 +502,27 @@ mod tests {
             assert!(journal.enabled(), "{}", journal.notice);
             journal.tx.send(fixture("lab")).unwrap();
             journal.pause(&empty);
-            journal.open_view(scope, Filter::default());
+            journal.open_view(scope.clone(), None, Filter::default());
             assert_eq!(journal.recent.packets.len(), 2);
             let mut labels = Vec::new();
             journal
                 .records(|packet| labels.push(packet.observed.namespace))
                 .unwrap();
             assert_eq!(labels, ["lab.child", "lab"]);
+            journal.open_view(
+                scope,
+                Some(Component::Interfaces(vec![Endpoint {
+                    namespace: "lab.child".into(),
+                    interface: "if#9".into(),
+                }])),
+                Filter::default(),
+            );
+            assert_eq!(journal.recent.packets.len(), 1);
+            let mut labels = Vec::new();
+            journal
+                .records(|packet| labels.push(packet.observed.namespace))
+                .unwrap();
+            assert_eq!(labels, ["lab.child"]);
         }
         assert!(fs::read(&path).unwrap().starts_with(&original));
         fs::remove_dir_all(root).unwrap();

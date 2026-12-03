@@ -33,6 +33,107 @@ enum Axis {
     Rows,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Preset {
+    Default,
+    Columns,
+    Rows,
+    Grid,
+}
+
+impl Preset {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Columns, Self::Rows, Self::Grid];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default · Topology and Inspector",
+            Self::Columns => "Side by side",
+            Self::Rows => "Stacked",
+            Self::Grid => "Grid",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Dock {
+    Left,
+    Right,
+    Above,
+    Below,
+    Swap,
+}
+
+impl Dock {
+    pub fn at(bounds: Rect, point: Position) -> Self {
+        let edge = |offset: u16, span: u16| {
+            let margin = (span / 4).max(1).min(span);
+            if offset < margin {
+                -1
+            } else if offset >= span - margin {
+                1
+            } else {
+                0
+            }
+        };
+        match edge(point.y.saturating_sub(bounds.y), bounds.height) {
+            -1 => Self::Above,
+            1 => Self::Below,
+            _ => match edge(point.x.saturating_sub(bounds.x), bounds.width) {
+                -1 => Self::Left,
+                1 => Self::Right,
+                _ => Self::Swap,
+            },
+        }
+    }
+
+    pub fn preview(self, bounds: Rect) -> (Rect, &'static str) {
+        let mut region = bounds;
+        let label = match self {
+            Self::Left => {
+                region.width = bounds.width.div_ceil(2);
+                "Dock left"
+            }
+            Self::Right => {
+                region.width = bounds.width.div_ceil(2);
+                region.x = bounds.right() - region.width;
+                "Dock right"
+            }
+            Self::Above => {
+                region.height = bounds.height.div_ceil(2);
+                "Dock above"
+            }
+            Self::Below => {
+                region.height = bounds.height.div_ceil(2);
+                region.y = bounds.bottom() - region.height;
+                "Dock below"
+            }
+            Self::Swap => "Swap panes",
+        };
+        (region, label)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ResizeMode {
+    #[default]
+    Reflow,
+    Independent,
+}
+
+impl ResizeMode {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Reflow => Self::Independent,
+            Self::Independent => Self::Reflow,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reflow => "Reflow neighbors",
+            Self::Independent => "This pane only",
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Tile {
     Pane(usize),
@@ -116,8 +217,23 @@ impl Tile {
         }
     }
 
-    fn ratio_mut(&mut self, path: &[bool]) -> Option<&mut Option<u16>> {
+    fn at(&self, path: &[bool]) -> Option<&Self> {
+        let Some((side, tail)) = path.split_first() else {
+            return Some(self);
+        };
+        let Self::Split { first, second, .. } = self else {
+            return None;
+        };
+        if *side {
+            second.at(tail)
+        } else {
+            first.at(tail)
+        }
+    }
+
+    fn split_mut(&mut self, path: &[bool]) -> Option<(&mut Axis, &mut Option<u16>)> {
         let Self::Split {
+            axis,
             ratio,
             first,
             second,
@@ -127,22 +243,25 @@ impl Tile {
             return None;
         };
         match path.split_first() {
-            None => Some(ratio),
+            None => Some((axis, ratio)),
             Some((side, tail)) => {
                 if *side {
-                    second.ratio_mut(tail)
+                    second.split_mut(tail)
                 } else {
-                    first.ratio_mut(tail)
+                    first.split_mut(tail)
                 }
             }
         }
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Workspace {
     pub views: Vec<View>,
     pub focused: usize,
     pub dragging: Option<usize>,
+    pub resize_mode: ResizeMode,
+    widths: [Option<u16>; 4],
     tree: Tile,
 }
 
@@ -152,6 +271,8 @@ impl Default for Workspace {
             views: vec![View::Topology, View::Inspector],
             focused: 0,
             dragging: None,
+            resize_mode: ResizeMode::default(),
+            widths: [None; 4],
             tree: Tile::split(Axis::Auto, Tile::Pane(0), Tile::Pane(1)),
         }
     }
@@ -159,6 +280,7 @@ impl Default for Workspace {
 
 pub(super) struct Split {
     pub panes: Vec<Rect>,
+    slots: Vec<Rect>,
     pub dividers: Vec<Rect>,
     pub stacked: Vec<bool>,
     bounds: Vec<Rect>,
@@ -166,6 +288,42 @@ pub(super) struct Split {
 }
 
 impl Workspace {
+    pub fn apply_preset(&mut self, preset: Preset) {
+        if matches!(preset, Preset::Default) {
+            let resize_mode = self.resize_mode;
+            *self = Self {
+                resize_mode,
+                ..Self::default()
+            };
+            return;
+        }
+        fn arrange(panes: &[usize], axis: Axis) -> Tile {
+            match panes {
+                [pane] => Tile::Pane(*pane),
+                _ => {
+                    let (first, second) = panes.split_at(panes.len().div_ceil(2));
+                    Tile::split(axis, arrange(first, axis), arrange(second, axis))
+                }
+            }
+        }
+        let mut panes = Vec::new();
+        self.tree.visit(&mut |pane| panes.push(pane));
+        self.tree = match preset {
+            Preset::Columns => arrange(&panes, Axis::Columns),
+            Preset::Rows => arrange(&panes, Axis::Rows),
+            Preset::Grid if panes.len() > 2 => {
+                let (left, right) = panes.split_at(panes.len() / 2);
+                Tile::split(
+                    Axis::Columns,
+                    arrange(left, Axis::Rows),
+                    arrange(right, Axis::Rows),
+                )
+            }
+            _ => arrange(&panes, Axis::Auto),
+        };
+        self.widths = [None; 4];
+    }
+
     pub fn focused_view(&self) -> View {
         self.views[self.focused]
     }
@@ -206,6 +364,8 @@ impl Workspace {
         }
         self.tree = self.tree.clone().remove(pane).expect("another pane exists");
         self.views.remove(pane);
+        self.widths[pane..].rotate_left(1);
+        self.widths[3] = None;
         self.focused = if self.focused > pane {
             self.focused - 1
         } else {
@@ -254,25 +414,16 @@ impl Workspace {
         if source == target || bounds.is_empty() {
             return;
         }
-        let side = |offset: u16, span: u16| {
-            if offset < (span / 4).max(1) {
-                -1
-            } else if offset >= span - (span / 4).max(1) {
-                1
-            } else {
-                0
+        let (axis, before) = match Dock::at(bounds, point) {
+            Dock::Above => (Axis::Rows, true),
+            Dock::Below => (Axis::Rows, false),
+            Dock::Left => (Axis::Columns, true),
+            Dock::Right => (Axis::Columns, false),
+            Dock::Swap => {
+                self.views.swap(source, target);
+                self.focused = target;
+                return;
             }
-        };
-        let vertical = side(point.y.saturating_sub(bounds.y), bounds.height);
-        let horizontal = side(point.x.saturating_sub(bounds.x), bounds.width);
-        let (axis, before) = if vertical != 0 {
-            (Axis::Rows, vertical < 0)
-        } else if horizontal != 0 {
-            (Axis::Columns, horizontal < 0)
-        } else {
-            self.views.swap(source, target);
-            self.focused = target;
-            return;
         };
         let view = self.views[source];
         self.close(source);
@@ -336,14 +487,85 @@ impl Workspace {
         let minimum = threshold.min(available / 2);
         let cells = offset.clamp(minimum, available - minimum);
         let next = (u32::from(cells) * 10_000).div_ceil(u32::from(available.max(1))) as u16;
-        if let Some(ratio) = self.tree.ratio_mut(&layout.paths[divider]) {
+        if let Some((_, ratio)) = self.tree.split_mut(&layout.paths[divider]) {
             *ratio = Some(next);
+        }
+    }
+
+    pub fn resize_edge(&mut self, area: Rect, pane: usize, delta: i32, mode: ResizeMode) {
+        if delta == 0 {
+            return;
+        }
+        let layout = self.layout(area);
+        let width = i32::from(layout.panes[pane].width);
+        let slot = i32::from(layout.slots[pane].width);
+        if mode == ResizeMode::Independent {
+            self.widths[pane] = Some((width + delta).clamp(slot.min(12), slot) as u16);
+            return;
+        }
+
+        // Allocate the width change across all horizontal sibling branches on the
+        // way to the root. Vertically stacked panes share their column width.
+        let desired = (width + delta).max(slot.min(17));
+        self.widths[pane] = None;
+        let change = desired - slot;
+        let mut branches = Vec::new();
+        for (id, path) in layout.paths.iter().enumerate() {
+            if layout.stacked[id] {
+                continue;
+            }
+            let Some(Tile::Split { first, second, .. }) = self.tree.at(path) else {
+                continue;
+            };
+            let left = first.contains(pane);
+            if !left && !second.contains(pane) {
+                continue;
+            }
+            let bounds = layout.bounds[id];
+            let divider = layout.dividers[id];
+            let sibling = if left {
+                bounds.right() - divider.right()
+            } else {
+                divider.x - bounds.x
+            };
+            let capacity = if change >= 0 {
+                sibling.saturating_sub(17)
+            } else {
+                sibling.max(1)
+            };
+            branches.push((id, left, i32::from(sibling), i32::from(capacity)));
+        }
+        let mut total: i32 = branches.iter().map(|branch| branch.3).sum();
+        let mut remaining = if change > 0 {
+            change.min(total)
+        } else {
+            change
+        };
+        let mut parent_delta = 0;
+        for (id, left, sibling, capacity) in branches {
+            let share = if total == 0 {
+                0
+            } else {
+                remaining * capacity / total
+            };
+            total -= capacity;
+            remaining -= share;
+            let available =
+                (i32::from(layout.bounds[id].width.saturating_sub(1)) + parent_delta).max(1);
+            let sibling = (sibling - share).clamp(0, available);
+            let first = if left { available - sibling } else { sibling };
+            if let Some((axis, ratio)) = self.tree.split_mut(&layout.paths[id]) {
+                *axis = Axis::Columns;
+                *ratio = Some(((first * 10_000 + available - 1) / available) as u16);
+            }
+            parent_delta += share;
         }
     }
 
     pub fn layout(&self, area: Rect) -> Split {
         let mut result = Split {
             panes: vec![Rect::default(); self.views.len()],
+            slots: vec![Rect::default(); self.views.len()],
             dividers: Vec::new(),
             stacked: Vec::new(),
             bounds: Vec::new(),
@@ -362,7 +584,9 @@ impl Workspace {
         } = tile
         else {
             if let Tile::Pane(id) = tile {
-                result.panes[*id] = area;
+                result.slots[*id] = area;
+                let width = self.widths[*id].unwrap_or(area.width).min(area.width);
+                result.panes[*id] = Rect::new(area.x, area.y, width, area.height);
             }
             return;
         };
