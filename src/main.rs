@@ -114,8 +114,7 @@ impl Worker {
 
 enum Mode {
     Normal,
-    Packets,
-    PacketJournal,
+    TrafficScope { cursor: usize },
     Theme { role: usize, channel: usize },
     PanePicker { pane: usize, item: usize },
     NamespacePicker { topology: bool },
@@ -165,6 +164,9 @@ struct App {
     packet_browser: packet_ui::Browser,
     packet_journal: packet_journal::Journal,
     journal_browser: packet_ui::Browser,
+    traffic_manual: bool,
+    traffic_scope: Option<CanvasFocus>,
+    pane_move: Option<(usize, Position, bool)>,
     completion: completion::Cycle,
     camera: Option<diagram::Camera>,
     canvas_drag: Option<CanvasDrag>,
@@ -188,7 +190,7 @@ struct App {
     hit: ui::HitAreas,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum CanvasFocus {
     #[default]
     Overview,
@@ -237,6 +239,9 @@ impl App {
             packet_browser: packet_ui::Browser::default(),
             packet_journal: packet_journal::Journal::default(),
             journal_browser: packet_ui::Browser::journal(),
+            traffic_manual: false,
+            traffic_scope: None,
+            pane_move: None,
             completion: completion::Cycle::default(),
             camera: None,
             canvas_drag: None,
@@ -394,6 +399,9 @@ impl App {
                     }
                 }
             }
+        }
+        if self.workspace.views.contains(&View::Traffic) && !self.traffic_manual {
+            self.refresh_journal_view(false);
         }
         if self.packet_journal.enabled() {
             self.packet_journal
@@ -715,7 +723,7 @@ impl App {
                 let index = step(self.explorer_index(), delta, self.explorer.len());
                 self.select_node(self.explorer[index].node.clone());
             }
-            View::Explorer => {}
+            View::Explorer | View::Traffic => {}
         }
     }
 
@@ -1011,6 +1019,32 @@ impl App {
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
             return true;
         }
+        if matches!(self.mode, Mode::Normal) && self.workspace.focused_view() == View::Traffic {
+            let browser = self.traffic_browser();
+            if k.code == KeyCode::Char('g') && !browser.editing() {
+                self.open_traffic_scope();
+                return false;
+            }
+            if browser.editing()
+                || (k.code == KeyCode::Tab && browser.showing_detail())
+                || matches!(
+                    k.code,
+                    KeyCode::F(2..=4)
+                        | KeyCode::Char('/')
+                        | KeyCode::Enter
+                        | KeyCode::Esc
+                        | KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                )
+            {
+                self.traffic_key(k);
+                return false;
+            }
+        }
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         if !matches!(k.code, KeyCode::Tab | KeyCode::Char(' ') | KeyCode::Null) {
             self.completion.reset();
@@ -1030,15 +1064,16 @@ impl App {
         }
         match mode {
             Mode::Normal => match k.code {
-                KeyCode::F(6) => self.mode = Mode::Packets,
-                KeyCode::F(7) => self.open_packet_journal(),
+                KeyCode::F(6) => self.show_traffic(true),
+                KeyCode::F(7) => self.show_traffic(false),
                 KeyCode::Char('q') => return true,
                 KeyCode::Char('r') => self.refresh(true),
                 KeyCode::Char('n') => self.open_picker(false),
                 KeyCode::Char('p') => self.open_pane_picker(self.workspace.focused),
                 KeyCode::Char('P') if k.kind == KeyEventKind::Press => {
-                    self.workspace.toggle_third()
+                    self.workspace.insert_after(self.workspace.last())
                 }
+                KeyCode::Char('X') => self.workspace.close(self.workspace.focused),
                 KeyCode::Char('C') => {
                     self.mode = Mode::Theme {
                         role: 0,
@@ -1146,40 +1181,21 @@ impl App {
                 KeyCode::Enter if self.workspace.focused_view() != View::Inspector => self.follow(),
                 _ => {}
             },
-            Mode::Packets => {
-                match self
-                    .packet_browser
-                    .key(k, &self.packets, None, &self.snapshot.scopes)
-                {
-                    packet_ui::Request::Close => return false,
-                    packet_ui::Request::Toggle => self.toggle_packet_capture(),
-                    packet_ui::Request::Saved(path) => self.toast(format!("Exported to {path}")),
-                    packet_ui::Request::Stay | packet_ui::Request::RefreshJournal => {}
-                }
-                self.mode = Mode::Packets;
-            }
-            Mode::PacketJournal => {
-                let journal = &self.packet_journal;
-                match self.journal_browser.key(
-                    k,
-                    &journal.recent,
-                    Some(journal),
-                    &self.snapshot.scopes,
-                ) {
-                    packet_ui::Request::Close => return false,
-                    packet_ui::Request::Toggle if self.demo => {
-                        self.journal_browser.message =
-                            "Packet recording is unavailable in demo mode".into();
+            Mode::TrafficScope { mut cursor } => {
+                let choices = self.traffic_scopes();
+                match k.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Enter => {
+                        self.select_traffic_scope(cursor);
+                        return false;
                     }
-                    packet_ui::Request::Toggle if self.packet_journal.enabled() => {
-                        self.packet_journal.pause(&self.snapshot);
-                    }
-                    packet_ui::Request::Toggle => self.packet_journal.enable(),
-                    packet_ui::Request::Saved(path) => self.toast(format!("Exported to {path}")),
-                    packet_ui::Request::RefreshJournal => self.open_packet_journal(),
-                    packet_ui::Request::Stay => {}
+                    KeyCode::Up => cursor = step(cursor, -1, choices.len()),
+                    KeyCode::Down => cursor = step(cursor, 1, choices.len()),
+                    KeyCode::Home => cursor = 0,
+                    KeyCode::End => cursor = choices.len().saturating_sub(1),
+                    _ => {}
                 }
-                self.mode = Mode::PacketJournal;
+                self.mode = Mode::TrafficScope { cursor };
             }
             Mode::Theme {
                 mut role,
@@ -1453,22 +1469,114 @@ impl App {
     }
 
     fn journal_scope(&self) -> CanvasFocus {
-        match &self.canvas_focus {
-            CanvasFocus::Overview => CanvasFocus::Namespace {
-                name: self.scope().name.clone(),
-                process: self.scope().current,
-            },
-            scope => scope.clone(),
-        }
+        self.traffic_scope
+            .as_ref()
+            .unwrap_or(&self.canvas_focus)
+            .clone()
     }
 
-    fn open_packet_journal(&mut self) {
-        if !self.demo {
-            let scope = self.journal_scope();
+    fn refresh_journal_view(&mut self, force: bool) {
+        let scope = self.journal_scope();
+        if !self.demo && (force || !self.packet_journal.view_matches(&scope)) {
             let filter = self.journal_browser.journal_filter();
             self.packet_journal.open_view(scope, filter);
         }
-        self.mode = Mode::PacketJournal;
+    }
+
+    fn show_traffic(&mut self, manual: bool) {
+        self.workspace.show_traffic();
+        self.traffic_manual = manual;
+        if !manual {
+            self.refresh_journal_view(false);
+        }
+    }
+
+    fn traffic_browser(&self) -> &packet_ui::Browser {
+        if self.traffic_manual {
+            &self.packet_browser
+        } else {
+            &self.journal_browser
+        }
+    }
+
+    fn traffic_key(&mut self, key: event::KeyEvent) {
+        let request = if self.traffic_manual {
+            self.packet_browser
+                .key(key, &self.packets, None, &self.snapshot.scopes)
+        } else {
+            let journal = &self.packet_journal;
+            self.journal_browser
+                .key(key, &journal.recent, Some(journal), &self.snapshot.scopes)
+        };
+        match request {
+            packet_ui::Request::Stay => {}
+            packet_ui::Request::Close => self.workspace.focus_next(true),
+            packet_ui::Request::Saved(path) => self.toast(format!("Exported to {path}")),
+            packet_ui::Request::RefreshJournal => self.refresh_journal_view(true),
+            packet_ui::Request::Toggle if self.traffic_manual => self.toggle_packet_capture(),
+            packet_ui::Request::Toggle if self.demo => {
+                self.journal_browser.message =
+                    "Packet recording is unavailable in demo mode".into();
+            }
+            packet_ui::Request::Toggle if self.packet_journal.enabled() => {
+                self.packet_journal.pause(&self.snapshot)
+            }
+            packet_ui::Request::Toggle => self.packet_journal.enable(),
+        }
+    }
+
+    fn traffic_scopes(&self) -> Vec<(Option<CanvasFocus>, String)> {
+        let mut choices = vec![
+            (None, "Follow topology".into()),
+            (Some(CanvasFocus::Overview), "All namespaces".into()),
+        ];
+        for group in namespaces::hierarchy(&self.snapshot.scopes, &self.folders.names) {
+            group.visit(0, &mut |entry, depth| {
+                let scope = if let Some(index) = entry.scope {
+                    let scope = &self.snapshot.scopes[index];
+                    CanvasFocus::Namespace {
+                        name: scope.name.clone(),
+                        process: scope.current,
+                    }
+                } else {
+                    CanvasFocus::Group(entry.name.clone())
+                };
+                choices.push((
+                    Some(scope),
+                    format!("{}{}", "  ".repeat(depth), entry.label),
+                ));
+            });
+        }
+        choices
+    }
+
+    fn focus_traffic(&mut self) {
+        if let Some(index) = self
+            .workspace
+            .views
+            .iter()
+            .position(|view| *view == View::Traffic)
+        {
+            self.workspace.focused = index;
+        }
+    }
+
+    fn open_traffic_scope(&mut self) {
+        self.focus_traffic();
+        let cursor = self
+            .traffic_scopes()
+            .iter()
+            .position(|(scope, _)| scope == &self.traffic_scope)
+            .unwrap_or(0);
+        self.mode = Mode::TrafficScope { cursor };
+    }
+
+    fn select_traffic_scope(&mut self, index: usize) {
+        if let Some((scope, _)) = self.traffic_scopes().into_iter().nth(index) {
+            self.traffic_scope = scope;
+            self.traffic_manual = false;
+            self.refresh_journal_view(true);
+        }
     }
 
     fn selected_packet_source(&self) -> Option<packet::Source> {
@@ -1530,16 +1638,13 @@ impl App {
     fn paste(&mut self, text: &str) {
         let input = match &mut self.mode {
             Mode::Command(command) => command,
-            Mode::Packets => {
-                let Some(input) = self.packet_browser.input() else {
-                    return;
+            Mode::Normal if self.workspace.focused_view() == View::Traffic => {
+                let browser = if self.traffic_manual {
+                    &mut self.packet_browser
+                } else {
+                    &mut self.journal_browser
                 };
-                input
-            }
-            Mode::PacketJournal => {
-                let Some(input) = self.journal_browser.input() else {
-                    return;
-                };
+                let Some(input) = browser.input() else { return };
                 input
             }
             Mode::Actions(wizard) => {
@@ -1573,6 +1678,31 @@ impl App {
             _ => 0,
         };
         let point = Position::new(m.column, m.row);
+        if let Some((pane, start, moved)) = self.pane_move {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.pane_move = Some((pane, start, moved || point != start));
+                    return;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.pane_move = None;
+                    if !moved && point == start {
+                        self.open_pane_picker(pane);
+                    } else if let Some(target) = self
+                        .hit
+                        .pane_frames
+                        .iter()
+                        .position(|bounds| bounds.contains(point))
+                    {
+                        self.workspace
+                            .dock(pane, target, self.hit.pane_frames[target], point);
+                    }
+                    return;
+                }
+                MouseEventKind::Down(_) => self.pane_move = None,
+                _ => {}
+            }
+        }
         if self.drag_canvas(point, m.kind) {
             return;
         }
@@ -1602,11 +1732,7 @@ impl App {
         }
         match mode {
             Mode::Normal => {
-                if down && self.hit.journal.contains(point) {
-                    self.open_packet_journal();
-                } else if down && self.hit.packets.contains(point) {
-                    self.mode = Mode::Packets;
-                } else if down && self.hit.config.contains(point) {
+                if down && self.hit.config.contains(point) {
                     self.mode = Mode::Theme {
                         role: 0,
                         channel: 0,
@@ -1636,8 +1762,20 @@ impl App {
                     };
                 } else if down && self.hit.output.contains(point) {
                     self.open_output();
-                } else if down && self.hit.pane_count.contains(point) {
-                    self.workspace.toggle_third();
+                } else if let Some(pane) = self
+                    .hit
+                    .pane_add
+                    .iter()
+                    .position(|bounds| down && bounds.contains(point))
+                {
+                    self.workspace.insert_after(pane);
+                } else if down && self.hit.traffic_scope.contains(point) {
+                    self.open_traffic_scope();
+                } else if down && self.hit.traffic_source.contains(point) {
+                    self.show_traffic(!self.traffic_manual);
+                } else if down && self.hit.traffic_export.contains(point) {
+                    self.focus_traffic();
+                    self.traffic_key(event::KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
                 } else if let Some(divider) = self
                     .hit
                     .dividers
@@ -1651,7 +1789,7 @@ impl App {
                     .iter()
                     .position(|area| down && area.contains(point))
                 {
-                    self.open_pane_picker(pane);
+                    self.pane_move = Some((pane, point, false));
                 } else if let Some(pane) = self
                     .hit
                     .pane_bodies
@@ -1661,37 +1799,16 @@ impl App {
                     self.mouse_pane(pane, point, m, down, wheel);
                 }
             }
-            Mode::Packets => {
-                if wheel != 0 {
-                    let code = if wheel < 0 {
-                        KeyCode::Up
-                    } else {
-                        KeyCode::Down
-                    };
-                    self.packet_browser.key(
-                        event::KeyEvent::new(code, KeyModifiers::NONE),
-                        &self.packets,
-                        None,
-                        &self.snapshot.scopes,
+            Mode::TrafficScope { cursor } => {
+                if down && self.hit.popup_rows.contains(point) {
+                    self.select_traffic_scope(
+                        self.hit.traffic_first + usize::from(point.y - self.hit.popup_rows.y),
                     );
-                }
-                self.mode = Mode::Packets;
-            }
-            Mode::PacketJournal => {
-                if wheel != 0 {
-                    let code = if wheel < 0 {
-                        KeyCode::Up
-                    } else {
-                        KeyCode::Down
+                } else if !down {
+                    self.mode = Mode::TrafficScope {
+                        cursor: step(cursor, wheel, self.traffic_scopes().len()),
                     };
-                    self.journal_browser.key(
-                        event::KeyEvent::new(code, KeyModifiers::NONE),
-                        &self.packet_journal.recent,
-                        Some(&self.packet_journal),
-                        &self.snapshot.scopes,
-                    );
                 }
-                self.mode = Mode::PacketJournal;
             }
             Mode::Theme { mut role, channel } => {
                 if down {
@@ -1915,6 +2032,16 @@ impl App {
                     if follow {
                         self.follow();
                     }
+                }
+            }
+            View::Traffic => {
+                if wheel != 0 {
+                    let code = if wheel < 0 {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    self.traffic_key(event::KeyEvent::new(code, KeyModifiers::NONE));
                 }
             }
             View::Inspector if down => {

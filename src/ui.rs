@@ -17,8 +17,10 @@ pub(super) struct HitAreas {
     pub theme_swatches: [Rect; theme::SWATCHES.len()],
     pub theme_presets: [Rect; 3],
     pub shortcuts: Rect,
-    pub packets: Rect,
-    pub journal: Rect,
+    pub traffic_scope: Rect,
+    pub traffic_source: Rect,
+    pub traffic_export: Rect,
+    pub traffic_first: usize,
     pub tour_button: Rect,
     pub tour: tour::HitAreas,
     operations: [Rect; Verb::ALL.len()],
@@ -29,10 +31,11 @@ pub(super) struct HitAreas {
     pub export: Rect,
     pub explorer: Rect,
     pub workspace: Rect,
-    pub pane_bodies: [Rect; 3],
-    pub pane_titles: [Rect; 3],
+    pub pane_bodies: [Rect; 4],
+    pub pane_titles: [Rect; 4],
+    pub pane_frames: [Rect; 4],
+    pub pane_add: [Rect; 4],
     pub dividers: Vec<Rect>,
-    pub pane_count: Rect,
     pub canvas: Rect,
     pub canvas_focus: Rect,
     pub topology_scope: Rect,
@@ -87,22 +90,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let s = app.scope();
     match &app.mode {
         Mode::Normal | Mode::Theme { .. } => {}
-        Mode::Packets => crate::packet_ui::render(
-            f,
-            overlay,
-            &app.packet_browser,
-            &app.packets,
-            None,
-            &app.snapshot.scopes,
-        ),
-        Mode::PacketJournal => crate::packet_ui::render(
-            f,
-            overlay,
-            &app.journal_browser,
-            &app.packet_journal.recent,
-            Some(&app.packet_journal),
-            &app.snapshot.scopes,
-        ),
+        Mode::TrafficScope { cursor } => traffic_scope_picker(f, app, overlay, *cursor),
         Mode::PanePicker { pane, item } => pane_picker(f, app, overlay, *pane, *item),
         Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
         Mode::Shortcuts { scroll } => shortcuts(f, app, overlay, *scroll),
@@ -292,11 +280,12 @@ fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         draw_divider(
             f,
             divider,
-            split.stacked,
+            split.stacked[index],
             app.workspace.dragging == Some(index),
         );
     }
     for (index, bounds) in split.panes.into_iter().enumerate() {
+        app.hit.pane_frames[index] = bounds;
         let view = app.workspace.views[index];
         let label = match view {
             View::Topology if bounds.width < 23 => "Topo",
@@ -335,7 +324,7 @@ fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         let mut frame = panel(title, app.workspace.focused == index);
         if view != View::Topology {
             let horizontal = u16::from(bounds.width >= 16);
-            let vertical = u16::from(bounds.height >= 16);
+            let vertical = u16::from(bounds.height >= 16 && view != View::Traffic);
             frame = frame.padding(Padding::symmetric(horizontal, vertical));
         }
         let body = frame.inner(bounds);
@@ -345,7 +334,85 @@ fn draw_workspace(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             View::Topology => draw_diagram(f, app, body),
             View::Explorer => draw_explorer(f, app, body),
             View::Inspector => draw_inspector(f, app, body),
+            View::Traffic => draw_traffic(f, app, body),
         }
+        if app.workspace.can_add() && bounds.width >= 4 && bounds.height >= 3 {
+            let grip = Rect::new(bounds.right() - 1, bounds.y, 1, bounds.height);
+            app.hit.pane_add[index] = grip;
+            let marker = Rect::new(grip.x, grip.y + grip.height / 2, 1, 1);
+            f.render_widget(Line::styled("+", theme::FOCUSED), marker);
+        }
+    }
+}
+
+fn draw_traffic(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let mut x = area.x;
+    let scope = app.traffic_scope.as_ref().map_or_else(
+        || app.canvas_scope_name().unwrap_or("All"),
+        |scope| match scope {
+            CanvasFocus::Overview => "All",
+            CanvasFocus::Namespace { name, .. } | CanvasFocus::Group(name) => name,
+        },
+    );
+    let tab = format!("Scope {scope} ▾ ");
+    let label = if Line::raw(&tab).width() + 16 <= usize::from(area.width) {
+        tab.as_str()
+    } else {
+        "Scope ▾ "
+    };
+    app.hit.traffic_scope = toolbar_item(f, area, &mut x, label, theme::FOCUSED);
+    let source = match (app.traffic_manual, area.width < 25) {
+        (true, true) => "Log ",
+        (false, true) => "Cap ",
+        (true, false) => "Journal ",
+        (false, false) => "Capture ",
+    };
+    app.hit.traffic_source = toolbar_item(f, area, &mut x, source, theme::HEADING);
+    app.hit.traffic_export = toolbar_item(f, area, &mut x, "Export", theme::HEADING);
+    let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let (browser, history, journal) = if app.traffic_manual {
+        (&app.packet_browser, &app.packets, None)
+    } else {
+        (
+            &app.journal_browser,
+            &app.packet_journal.recent,
+            Some(&app.packet_journal),
+        )
+    };
+    crate::packet_ui::render(f, body, browser, history, journal, &app.snapshot.scopes);
+}
+
+fn traffic_scope_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, cursor: usize) {
+    let choices = app.traffic_scopes();
+    let rect = scope_dropdown(
+        area,
+        app.hit.traffic_scope,
+        35,
+        (choices.len() + 2).min(21) as u16,
+    );
+    let border = panel(" Traffic scope ", true).padding(Padding::horizontal(1));
+    let rows = border.inner(rect);
+    app.hit.popup_rows = rows;
+    let first = cursor.saturating_sub(usize::from(rows.height.saturating_sub(1)));
+    app.hit.traffic_first = first;
+    f.render_widget(Clear, rect);
+    f.render_widget(border, rect);
+    for (offset, (_, label)) in choices
+        .iter()
+        .skip(first)
+        .take(usize::from(rows.height))
+        .enumerate()
+    {
+        let row = Rect::new(rows.x, rows.y + offset as u16, rows.width, 1);
+        let style = if first + offset == cursor {
+            theme::SELECTED
+        } else {
+            Style::default()
+        };
+        f.render_widget(Line::styled(label, style), row);
     }
 }
 
@@ -777,25 +844,6 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     );
     app.hit.export = toolbar_item(f, area, &mut x, " Export ", Style::default());
     app.hit.output = toolbar_item(f, area, &mut x, " Output ", Style::default());
-    if area.right().saturating_sub(x) >= 7 {
-        let label = if app.workspace.views.len() == 2 {
-            " + Pane "
-        } else {
-            " − Pane "
-        };
-        app.hit.pane_count = toolbar_item(f, area, &mut x, label, theme::HEADING);
-    }
-    if area.right().saturating_sub(x) >= 9 {
-        app.hit.packets = toolbar_item(f, area, &mut x, " Packets ", theme::HEADING);
-    }
-    if area.right().saturating_sub(x) >= 10 {
-        let label = if app.packet_journal.listeners() > 0 {
-            " Journal● "
-        } else {
-            " Journal "
-        };
-        app.hit.journal = toolbar_item(f, area, &mut x, label, theme::HEADING);
-    }
     if area.height > 1 {
         f.render_widget(
             Block::default()
@@ -977,7 +1025,7 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
         &[
             ("n, t", "Pick a namespace or open the tour"),
             ("Enter", "Focus a frame, follow a peer, or open a branch"),
-            ("Tab, p, P", "Focus, choose, or add a pane"),
+            ("Tab, p, P, X", "Focus, choose, add, or close a pane"),
             ("Alt-←, Alt-→", "Resize panes"),
             ("1, 2, 3, 4", "Namespace, routes, rules, output"),
         ],
@@ -986,8 +1034,8 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             (":", "Open the native command bar"),
             ("j, r", "Toggle JSON or refresh now"),
             ("e", "Export JSON"),
-            ("F6", "Capture and browse packets"),
-            ("F7", "Browse scope packet journal"),
+            ("F6, F7", "Traffic pane: capture or journal"),
+            ("g", "Choose scope in Traffic"),
             ("C", "Config / Theme"),
             ("Esc, q, Ctrl-C", "Close menu or exit"),
         ],

@@ -227,7 +227,7 @@ def workspace(container):
             tcpdump_available = bool(host("sh", "-c", "command -v tcpdump || true").strip())
             if tcpdump_available:
                 terminal.keys("F7")
-                terminal.expect("Scope packet journal", "Journal on · 1 namespace listeners")
+                terminal.expect("Traffic ▾", "Journal on · 3 namespace listeners")
                 sleep(0.4)
                 ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
                 terminal.expect("OUT ICMP", "IN ICMP")
@@ -260,7 +260,9 @@ def workspace(container):
                 terminal.keys("Enter", "F3")
                 terminal.expect("Sort: Oldest", "OUT ICMP", absent=("IN ICMP",))
                 terminal.keys("Enter")
-                terminal.expect("Link type 1", "Bytes at offset 0")
+                terminal.expect("Link type 1")
+                terminal.keys("Tab")
+                terminal.expect("Bytes at offset 0")
                 terminal.keys("Enter", "F4", "C-u")
                 packets_path = "/tmp/vis-virt-net-packets.json"
                 terminal.text(packets_path)
@@ -276,9 +278,11 @@ def workspace(container):
                     assert packet["receiving_endpoint"] == {"namespace": "alpha", "interface": "a0"}
                     assert packet["metadata"]["destination_ip"] == "192.0.2.1"
                     assert len(bytes.fromhex(packet["frame_hex"])) == packet["original_length"]
-                terminal.escape()
-                terminal.expect("Captured packets", "OUT ICMP")
-                print("PASS real veth capture in both directions, Inspector, filters, sort, and exact frame JSON")
+                terminal.expect("Traffic ▾", "OUT ICMP")
+                terminal.keys("X")
+                terminal.expect("Inspector ▾", absent=("Traffic ▾",))
+                terminal.keys("BTab")
+                print("PASS real veth capture in both directions in Traffic, filters, sort, and exact frame JSON")
             ip("-n", "beta", "address", "add", "192.0.2.43/32", "dev", "b0")
             terminal.expect("192.0.2.43/32")
             ip("-n", "beta", "address", "delete", "192.0.2.43/32", "dev", "b0")
@@ -325,12 +329,12 @@ def workspace(container):
             terminal.expect("•", timeout=4)
             print("PASS dotted namespace grouping and counter-driven link motion during traffic")
 
-            terminal.click("+ Pane")
+            terminal.keys("P")
             terminal.expect("Network Explorer ▾", "Topology ▾", "Inspector ▾")
             terminal.keys("2")
             terminal.click("↗ IPv4  192.0.2.0/24")
             terminal.expect("Route 192.0.2.0/24", "Interface    b0", "Network Explorer ▾")
-            terminal.click("− Pane")
+            terminal.keys("Tab", "X")
             terminal.expect("Topology ▾", "Inspector ▾", absent=("Network Explorer ▾",))
             terminal.keys("1")
             print("PASS third pane and shared route selection")
@@ -351,7 +355,7 @@ def workspace(container):
                 ip("-n", "beta.workload", "link", "set", "lo", "up")
                 ip("netns", "exec", "beta.workload", "ping", "-n", "-c", "2", "-i", "0.2", "-W", "1", "127.0.0.1")
                 terminal.expect("ICMP", "beta.workload/lo (127.0.0.1)")
-                terminal.escape()
+                terminal.keys("X")
                 print("PASS automatic journal includes nested namespace traffic")
             terminal.click("[○ nested0")
             terminal.expect("Namespace  beta.workload", "Scope beta ▾", "╭ workload")
@@ -401,7 +405,7 @@ def workspace(container):
             terminal.keys("1")
             print("PASS pane view changes, swapping, and dragging the divider")
 
-            terminal.keys("p", "End", "Enter")
+            terminal.keys("p", "Home", "Down", "Down", "Enter")
             terminal.expect("Network Explorer")
             terminal.keys("1", "Down", "Down", "Down")
             terminal.expect("b0  ↔ alpha / a0", "Addresses", "192.0.2.2/24", "fd00::2/64")

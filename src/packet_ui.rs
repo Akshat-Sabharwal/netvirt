@@ -1,17 +1,16 @@
 use crate::{
-    center,
     completion::{self, Candidate},
     export,
     model::Scope,
     packet::{Direction, Endpoint, History, Packet},
     packet_journal::Journal,
-    theme, ui,
+    theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::Rect,
     text::Line,
-    widgets::{block::Padding, Clear, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
     Frame,
 };
 use serde::Serialize;
@@ -285,6 +284,14 @@ struct Document<'a> {
 }
 
 impl Browser {
+    pub fn editing(&self) -> bool {
+        !matches!(self.field, Field::List)
+    }
+
+    pub fn showing_detail(&self) -> bool {
+        self.page.is_some()
+    }
+
     pub fn journal() -> Self {
         Self {
             path: "scope-packets.json".into(),
@@ -639,22 +646,18 @@ pub(super) fn render(
     journal: Option<&Journal>,
     scopes: &[Scope],
 ) {
-    let rect = center(area, 118, area.height.saturating_sub(2));
-    frame.render_widget(Clear, rect);
-    let title = journal.map_or_else(
-        || " Packets ".into(),
-        |journal| format!(" Scope packet journal · {} ", journal.scope_label()),
-    );
-    let block = ui::panel(title, true).padding(Padding::horizontal(ui::dialog_inset(rect.width)));
-    let body = block.inner(rect);
-    frame.render_widget(block, rect);
+    let body = area;
     if body.height < 6 {
         return;
     }
     let row = |offset| Rect::new(body.x, body.y + offset, body.width, 1);
     let status = if let Some(journal) = journal {
         if journal.enabled() {
-            format!("Journal on · {} namespace listeners", journal.listeners())
+            format!(
+                "Journal on · {} namespace listeners · {}",
+                journal.listeners(),
+                journal.scope_label()
+            )
         } else {
             "Journal paused".into()
         }
@@ -686,12 +689,17 @@ pub(super) fn render(
     } else {
         "Capture"
     };
-    frame.render_widget(
-        Line::raw(format!(
-            "F2 {toggle}   F3 Sort: {sort}   / Filter   F4 Export   Enter Detail   Esc Back"
-        )),
-        row(1),
-    );
+    let compact = body.width < 68 && body.height >= 8;
+    let input_row = 2 + u16::from(compact);
+    let controls = if compact {
+        format!("F2 {toggle}  F3 Sort: {sort}")
+    } else {
+        format!("F2 {toggle}   F3 Sort: {sort}   / Filter   F4 Export   Enter Detail")
+    };
+    frame.render_widget(Line::raw(controls), row(1));
+    if compact {
+        frame.render_widget(Line::raw("/ Filter  F4 Export  Enter Detail"), row(2));
+    }
     let (field, input, editing) = match browser.field {
         Field::Path => ("Save", &browser.path, true),
         Field::Filter => ("Filter", &browser.filter, true),
@@ -703,7 +711,7 @@ pub(super) fn render(
             "{field}: {}{cursor}",
             tail(input, body.width.saturating_sub(9))
         )),
-        row(2),
+        row(input_row),
     );
     let error = !browser.message.is_empty();
     let suggestions = matches!(browser.field, Field::Filter)
@@ -746,7 +754,8 @@ pub(super) fn render(
         ),
         row(body.height - 1),
     );
-    let results = Rect::new(body.x, body.y + 4, body.width, body.height - 5);
+    let start = input_row + 1 + u16::from(body.height >= 12);
+    let results = Rect::new(body.x, body.y + start, body.width, body.height - start - 1);
     if let Some(page) = browser.page {
         let mut lines = Vec::new();
         if let Some(packet) = browser.detail(history) {
@@ -841,7 +850,7 @@ pub(super) fn render(
                             Default::default()
                         },
                     ),
-                    row(4 + (index - first) as u16),
+                    row(start + (index - first) as u16),
                 );
             }
         }

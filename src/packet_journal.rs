@@ -125,6 +125,10 @@ impl Journal {
         }
     }
 
+    pub fn view_matches(&self, scope: &CanvasFocus) -> bool {
+        self.view.as_ref().is_some_and(|(view, _)| view == scope)
+    }
+
     pub fn includes_scope(&self, scope: &Scope) -> bool {
         self.view
             .as_ref()

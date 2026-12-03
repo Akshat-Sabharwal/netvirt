@@ -5,16 +5,136 @@ pub(super) enum View {
     Topology,
     Inspector,
     Explorer,
+    Traffic,
 }
 
 impl View {
-    pub const ALL: [Self; 3] = [Self::Topology, Self::Inspector, Self::Explorer];
+    pub const ALL: [Self; 4] = [
+        Self::Topology,
+        Self::Inspector,
+        Self::Explorer,
+        Self::Traffic,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Topology => "Topology",
             Self::Inspector => "Inspector",
             Self::Explorer => "Network Explorer",
+            Self::Traffic => "Traffic",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Axis {
+    Auto,
+    Columns,
+    Rows,
+}
+
+#[derive(Clone)]
+enum Tile {
+    Pane(usize),
+    Split {
+        axis: Axis,
+        ratio: Option<u16>,
+        first: Box<Tile>,
+        second: Box<Tile>,
+    },
+}
+
+impl Tile {
+    fn split(axis: Axis, first: Self, second: Self) -> Self {
+        Self::Split {
+            axis,
+            ratio: None,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn contains(&self, pane: usize) -> bool {
+        match self {
+            Self::Pane(id) => *id == pane,
+            Self::Split { first, second, .. } => first.contains(pane) || second.contains(pane),
+        }
+    }
+
+    fn pane_mut(&mut self, pane: usize) -> Option<&mut Self> {
+        match self {
+            Self::Pane(id) if *id == pane => Some(self),
+            Self::Pane(_) => None,
+            Self::Split { first, second, .. } => {
+                first.pane_mut(pane).or_else(|| second.pane_mut(pane))
+            }
+        }
+    }
+
+    fn remove(self, pane: usize) -> Option<Self> {
+        match self {
+            Self::Pane(id) => {
+                (id != pane).then_some(Self::Pane(if id > pane { id - 1 } else { id }))
+            }
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.remove(pane), second.remove(pane)) {
+                (Some(first), Some(second)) => Some(Self::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (first, second) => first.or(second),
+            },
+        }
+    }
+
+    fn visit(&self, visit: &mut impl FnMut(usize)) {
+        match self {
+            Self::Pane(id) => visit(*id),
+            Self::Split { first, second, .. } => {
+                first.visit(visit);
+                second.visit(visit);
+            }
+        }
+    }
+
+    fn weight(&self, views: &[View]) -> u16 {
+        match self {
+            Self::Pane(id) => {
+                if views[*id] == View::Topology {
+                    15
+                } else {
+                    10
+                }
+            }
+            Self::Split { first, second, .. } => first.weight(views) + second.weight(views),
+        }
+    }
+
+    fn ratio_mut(&mut self, path: &[bool]) -> Option<&mut Option<u16>> {
+        let Self::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        match path.split_first() {
+            None => Some(ratio),
+            Some((side, tail)) => {
+                if *side {
+                    second.ratio_mut(tail)
+                } else {
+                    first.ratio_mut(tail)
+                }
+            }
         }
     }
 }
@@ -23,8 +143,7 @@ pub(super) struct Workspace {
     pub views: Vec<View>,
     pub focused: usize,
     pub dragging: Option<usize>,
-    split: Option<u16>,
-    triple: Option<[u16; 2]>,
+    tree: Tile,
 }
 
 impl Default for Workspace {
@@ -33,17 +152,17 @@ impl Default for Workspace {
             views: vec![View::Topology, View::Inspector],
             focused: 0,
             dragging: None,
-            split: None,
-            triple: None,
+            tree: Tile::split(Axis::Auto, Tile::Pane(0), Tile::Pane(1)),
         }
     }
 }
 
-#[derive(Default)]
 pub(super) struct Split {
     pub panes: Vec<Rect>,
     pub dividers: Vec<Rect>,
-    pub stacked: bool,
+    pub stacked: Vec<bool>,
+    bounds: Vec<Rect>,
+    paths: Vec<Vec<bool>>,
 }
 
 impl Workspace {
@@ -60,176 +179,237 @@ impl Workspace {
         self.focused = pane;
     }
 
-    pub fn toggle_third(&mut self) {
-        if self.views.len() == 3 {
-            self.views.pop();
-            self.focused = self.focused.min(1);
-        } else {
-            let missing = View::ALL
-                .into_iter()
-                .find(|view| !self.views.contains(view))
-                .expect("a view is available for the third pane");
-            self.views.push(missing);
+    pub fn can_add(&self) -> bool {
+        self.views.len() < View::ALL.len()
+    }
+
+    pub fn insert_after(&mut self, pane: usize) {
+        if let Some(view) = View::ALL
+            .into_iter()
+            .find(|view| !self.views.contains(view))
+        {
+            self.insert(pane, view, Axis::Auto);
         }
+    }
+
+    fn insert(&mut self, pane: usize, view: View, axis: Axis) -> usize {
+        let id = self.views.len();
+        *self.tree.pane_mut(pane).expect("pane exists") =
+            Tile::split(axis, Tile::Pane(pane), Tile::Pane(id));
+        self.views.push(view);
+        id
+    }
+
+    pub fn close(&mut self, pane: usize) {
+        if self.views.len() <= 1 {
+            return;
+        }
+        self.tree = self.tree.clone().remove(pane).expect("another pane exists");
+        self.views.remove(pane);
+        self.focused = if self.focused > pane {
+            self.focused - 1
+        } else {
+            self.focused.min(self.views.len() - 1)
+        };
         self.dragging = None;
+    }
+
+    pub fn show_traffic(&mut self) {
+        let pane = self
+            .views
+            .iter()
+            .position(|view| *view == View::Traffic)
+            .unwrap_or_else(|| self.insert(self.last(), View::Traffic, Axis::Rows));
+        self.focused = pane;
+    }
+
+    pub fn last(&self) -> usize {
+        let mut last = 0;
+        self.tree.visit(&mut |id| last = id);
+        last
     }
 
     pub fn show_inspector(&mut self) -> usize {
         if let Some(pane) = self.views.iter().position(|view| *view == View::Inspector) {
             return pane;
         }
-        let pane = 1 - self.focused;
-        self.views[pane] = View::Inspector;
-        pane
+        let pane = (0..self.views.len())
+            .find(|pane| *pane != self.focused && self.views[*pane] != View::Traffic);
+        if let Some(pane) = pane {
+            self.views[pane] = View::Inspector;
+            pane
+        } else {
+            self.insert(self.last(), View::Inspector, Axis::Auto)
+        }
     }
 
     pub fn focus_next(&mut self, reverse: bool) {
-        let len = self.views.len();
-        self.focused = (self.focused + if reverse { len - 1 } else { 1 }) % len;
+        let mut order = Vec::with_capacity(self.views.len());
+        self.tree.visit(&mut |id| order.push(id));
+        let index = order.iter().position(|id| *id == self.focused).unwrap_or(0);
+        self.focused = order[(index + if reverse { order.len() - 1 } else { 1 }) % order.len()];
+    }
+
+    pub fn dock(&mut self, source: usize, target: usize, bounds: Rect, point: Position) {
+        if source == target || bounds.is_empty() {
+            return;
+        }
+        let side = |offset: u16, span: u16| {
+            if offset < (span / 4).max(1) {
+                -1
+            } else if offset >= span - (span / 4).max(1) {
+                1
+            } else {
+                0
+            }
+        };
+        let vertical = side(point.y.saturating_sub(bounds.y), bounds.height);
+        let horizontal = side(point.x.saturating_sub(bounds.x), bounds.width);
+        let (axis, before) = if vertical != 0 {
+            (Axis::Rows, vertical < 0)
+        } else if horizontal != 0 {
+            (Axis::Columns, horizontal < 0)
+        } else {
+            self.views.swap(source, target);
+            self.focused = target;
+            return;
+        };
+        let view = self.views[source];
+        self.close(source);
+        let target = target - usize::from(source < target);
+        let id = self.views.len();
+        let moving = Tile::Pane(id);
+        let anchor = Tile::Pane(target);
+        let (first, second) = if before {
+            (moving, anchor)
+        } else {
+            (anchor, moving)
+        };
+        *self.tree.pane_mut(target).expect("drop target exists") = Tile::split(axis, first, second);
+        self.views.push(view);
+        self.focused = id;
     }
 
     pub fn resize_by(&mut self, area: Rect, percent: i32) {
         let layout = self.layout(area);
-        let divider = self.focused.min(layout.dividers.len() - 1);
-        let bounds = layout.dividers[divider];
-        let shift = |position, span| {
-            (i32::from(position) + i32::from(span) * percent / 100).clamp(0, i32::from(u16::MAX))
-                as u16
+        let mut choices = layout.paths.iter().enumerate().filter(|(_, path)| {
+            let mut tile = &self.tree;
+            for side in path.iter().copied() {
+                let Tile::Split { first, second, .. } = tile else {
+                    return false;
+                };
+                tile = if side { second } else { first };
+            }
+            tile.contains(self.focused)
+        });
+        let Some((id, _)) = choices.next_back() else {
+            return;
         };
-        let point = if layout.stacked {
-            Position::new(bounds.x, shift(bounds.y, area.height))
+        let divider = layout.dividers[id];
+        let stacked = layout.stacked[id];
+        let span = if stacked {
+            layout.bounds[id].height
         } else {
-            Position::new(shift(bounds.x, area.width), bounds.y)
+            layout.bounds[id].width
         };
-        self.resize_at(area, divider, point);
+        let delta = i32::from(span) * percent / 100;
+        let slide = |value: u16| (i32::from(value) + delta).clamp(0, i32::from(u16::MAX)) as u16;
+        let point = if stacked {
+            Position::new(divider.x, slide(divider.y))
+        } else {
+            Position::new(slide(divider.x), divider.y)
+        };
+        self.resize_at(area, id, point);
     }
 
     pub fn resize_at(&mut self, area: Rect, divider: usize, point: Position) {
         let layout = self.layout(area);
-        let stacked = layout.stacked;
-        let start = |rect: Rect| {
-            if stacked {
-                rect.y.saturating_sub(area.y)
-            } else {
-                rect.x.saturating_sub(area.x)
-            }
+        let Some(bounds) = layout.bounds.get(divider) else {
+            return;
         };
-        let sizes = self.sizes(area, stacked);
-        let mut positions: Vec<_> = layout
-            .dividers
-            .iter()
-            .map(|bounds| start(*bounds))
-            .collect();
-        let lower = start(layout.panes[divider]) + sizes.minimum;
-        let upper = start(layout.panes[divider + 1])
-            + if stacked {
-                layout.panes[divider + 1].height
-            } else {
-                layout.panes[divider + 1].width
-            };
-        positions[divider] = start(Rect::new(point.x, point.y, 0, 0)).clamp(
-            lower.min(upper),
-            upper
-                .saturating_sub(sizes.minimum + sizes.handle)
-                .max(lower.min(upper)),
-        );
-        let ratio = |index: usize| {
-            let cells = u32::from(positions[index].saturating_sub(index as u16 * sizes.handle));
-            (cells * 10_000 / u32::from(sizes.space.max(1))) as u16
-        };
-        if positions.len() == 1 {
-            self.split = Some(ratio(0));
+        let (offset, span, threshold) = if layout.stacked[divider] {
+            (point.y.saturating_sub(bounds.y), bounds.height, 3)
         } else {
-            self.triple = Some([ratio(0), ratio(1)]);
+            (point.x.saturating_sub(bounds.x), bounds.width, 17)
+        };
+        let available = span.saturating_sub(1);
+        let minimum = threshold.min(available / 2);
+        let cells = offset.clamp(minimum, available - minimum);
+        let next = (u32::from(cells) * 10_000).div_ceil(u32::from(available.max(1))) as u16;
+        if let Some(ratio) = self.tree.ratio_mut(&layout.paths[divider]) {
+            *ratio = Some(next);
         }
     }
 
     pub fn layout(&self, area: Rect) -> Split {
-        let stacked = area.width < if self.views.len() == 3 { 96 } else { 60 };
-        let Sizes {
-            space,
-            minimum,
-            handle,
-        } = self.sizes(area, stacked);
-        let ratios = self.ratios(area, stacked);
-        let place = |offset, length| {
+        let mut result = Split {
+            panes: vec![Rect::default(); self.views.len()],
+            dividers: Vec::new(),
+            stacked: Vec::new(),
+            bounds: Vec::new(),
+            paths: Vec::new(),
+        };
+        self.place(&self.tree, area, &mut Vec::new(), &mut result);
+        result
+    }
+
+    fn place(&self, tile: &Tile, area: Rect, path: &mut Vec<bool>, result: &mut Split) {
+        let Tile::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = tile
+        else {
+            if let Tile::Pane(id) = tile {
+                result.panes[*id] = area;
+            }
+            return;
+        };
+        let stacked = match axis {
+            Axis::Rows => true,
+            Axis::Columns => false,
+            Axis::Auto => area.width < 60,
+        };
+        let span = if stacked { area.height } else { area.width };
+        let gap = u16::from(span >= 3);
+        let available = span - gap;
+        let threshold = if stacked { 3 } else { 17 };
+        let minimum = threshold.min(available / 2);
+        let first_cells = if let Some(ratio) = ratio {
+            (u32::from(available) * u32::from(*ratio) + 5000) / 10_000
+        } else if self.views.len() == 2
+            && !stacked
+            && first.contains(
+                self.views
+                    .iter()
+                    .position(|view| *view == View::Topology)
+                    .unwrap_or(usize::MAX),
+            )
+        {
+            52.max(u32::from(available) * 56 / 100)
+        } else {
+            let a = u32::from(first.weight(&self.views));
+            let b = u32::from(second.weight(&self.views));
+            u32::from(available) * a / (a + b)
+        } as u16;
+        let at = first_cells.clamp(minimum, available - minimum);
+        let segment = |offset, length| {
             if stacked {
                 Rect::new(area.x, area.y + offset, area.width, length)
             } else {
                 Rect::new(area.x + offset, area.y, length, area.height)
             }
         };
-        let mut result = Split {
-            stacked,
-            ..Split::default()
-        };
-        let mut previous = 0;
-        for (index, ratio) in ratios.into_iter().take(self.views.len()).enumerate() {
-            let remaining = (self.views.len() - index - 1) as u16;
-            let end = if remaining == 0 {
-                space
-            } else {
-                ((u32::from(space) * u32::from(ratio) + 5000) / 10_000) as u16
-            }
-            .clamp(previous + minimum, space - minimum * remaining);
-            let offset = index as u16 * handle;
-            result.panes.push(place(previous + offset, end - previous));
-            if remaining > 0 {
-                result.dividers.push(place(end + offset, handle));
-            }
-            previous = end;
-        }
-        result
+        result.dividers.push(segment(at, gap));
+        result.stacked.push(stacked);
+        result.bounds.push(area);
+        result.paths.push(path.clone());
+        path.push(false);
+        self.place(first, segment(0, at), path, result);
+        path.pop();
+        path.push(true);
+        self.place(second, segment(at + gap, available - at), path, result);
+        path.pop();
     }
-
-    fn sizes(&self, area: Rect, stacked: bool) -> Sizes {
-        let count = self.views.len() as u16;
-        let span = if stacked { area.height } else { area.width };
-        let handle = u16::from(span >= count - 1);
-        let space = span - handle * (count - 1);
-        let minimum = (if stacked { 3 } else { 17 }).min(space / count);
-        Sizes {
-            space,
-            minimum,
-            handle,
-        }
-    }
-
-    fn ratios(&self, area: Rect, stacked: bool) -> [u16; 3] {
-        if self.views.len() == 3 {
-            if let Some([first, second]) = self.triple {
-                return [first, second, 10_000];
-            }
-            let mut sum = 0;
-            return std::array::from_fn(|index| {
-                sum += if self.views[index] == View::Topology && !stacked {
-                    4800
-                } else if stacked {
-                    3333
-                } else {
-                    2600
-                };
-                sum
-            });
-        }
-        let first = self.split.unwrap_or_else(|| {
-            let browser = if stacked {
-                5600
-            } else {
-                (520_000 / u32::from(area.width - 1)).max(5600) as u16
-            };
-            match self.views[..] {
-                [View::Topology, _] => browser,
-                [_, View::Topology] => 10_000 - browser,
-                _ => 5000,
-            }
-        });
-        [first, 10_000, 10_000]
-    }
-}
-
-struct Sizes {
-    space: u16,
-    minimum: u16,
-    handle: u16,
 }

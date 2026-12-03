@@ -62,13 +62,6 @@ pub(super) fn describe(app: &App) -> Description {
                     property(b, format!("{} / {}", edge.b_scope, edge.b)),
                 ]);
             }
-            captured_packets(&mut lines, app, |endpoint| {
-                (endpoint.namespace == edge.a_scope && endpoint.interface == edge.a)
-                    || (edge.kind == "veth"
-                        && endpoint.namespace == edge.b_scope
-                        && endpoint.interface == edge.b)
-            });
-            activity(&mut lines, app, |candidate| candidate == edge);
             lines
         }
         Node::Links => {
@@ -194,13 +187,6 @@ fn link_details(
         lines.extend(json_lines(&link.raw));
         return lines;
     }
-    captured_packets(&mut lines, app, |endpoint| {
-        endpoint.namespace == scope.name && endpoint.interface == link.name
-    });
-    activity(&mut lines, app, |edge| {
-        (edge.a_scope == scope.name && edge.a == link.name)
-            || (edge.b_scope == scope.name && edge.b == link.name)
-    });
     let admin = if link.admin_up { "UP" } else { "DOWN" };
     lines.extend([
         property_value("Admin", Span::styled(admin, theme::link_state(admin))),
@@ -284,117 +270,6 @@ fn link_details(
         }
     }
     lines
-}
-
-fn captured_packets(
-    lines: &mut Vec<Line<'static>>,
-    app: &App,
-    matches: impl Fn(&crate::packet::Endpoint) -> bool,
-) {
-    let recent: Vec<_> = app
-        .packets
-        .packets
-        .iter()
-        .rev()
-        .filter(|packet| matches(&packet.observed))
-        .take(3)
-        .collect();
-    if recent.is_empty() && !app.packets.active().is_some_and(matches) {
-        lines.push(Line::styled(
-            "F6 opens packet capture and history",
-            theme::MUTED,
-        ));
-        return;
-    }
-    section(lines, "Captured packets · F6 for details");
-    if recent.is_empty() {
-        lines.push(Line::raw("Waiting for packets"));
-    }
-    lines.extend(
-        recent
-            .into_iter()
-            .map(|packet| Line::raw(crate::packet_ui::summary(packet))),
-    );
-}
-
-fn activity(
-    lines: &mut Vec<Line<'static>>,
-    app: &App,
-    matches: impl Fn(&crate::model::Edge) -> bool,
-) {
-    if !app.snapshot.edges.iter().any(&matches) {
-        return;
-    }
-    section(lines, "Packet activity · counter estimates");
-    let wall_time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let now = std::time::Instant::now();
-    let mut shown = std::collections::HashSet::new();
-    for transfer in app
-        .traffic
-        .transfers()
-        .rev()
-        .filter(|t| {
-            let current_index = |scope: &str, name: &str| {
-                app.snapshot
-                    .scopes
-                    .iter()
-                    .find(|s| s.name == scope)
-                    .and_then(|s| s.links.iter().find(|l| l.name == name))
-                    .map(|l| l.index)
-            };
-            matches(&t.edge)
-                && current_index(&t.edge.a_scope, &t.edge.a) == Some(t.a_ifindex)
-                && current_index(&t.edge.b_scope, &t.edge.b) == Some(t.b_ifindex)
-                && wall_time.saturating_sub(t.observed_at_unix_ms) <= 5_000
-        })
-        .filter(|t| shown.insert(&t.edge))
-        .take(3)
-    {
-        let edge = &transfer.edge;
-        let progress = app.traffic.progress(edge, now);
-        for (index, (from, from_link, to, to_link, count)) in [
-            (
-                &edge.a_scope,
-                &edge.a,
-                &edge.b_scope,
-                &edge.b,
-                transfer.a_to_b_packets,
-            ),
-            (
-                &edge.b_scope,
-                &edge.b,
-                &edge.a_scope,
-                &edge.a,
-                transfer.b_to_a_packets,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut line = Line::raw(format!(
-                "{from} / {from_link} → {to} / {to_link}: {count} packets"
-            ));
-            if let Some(progress) = progress[index] {
-                let cells = 5;
-                let cursor = (progress * cells as f32) as usize;
-                let track: String = (0..cells)
-                    .map(|index| if index == cursor { '•' } else { '─' })
-                    .collect();
-                line.spans
-                    .insert(0, Span::styled(format!("{track}  "), theme::FOCUSED));
-            }
-            lines.push(line);
-        }
-    }
-    if shown.is_empty() {
-        lines.push(Line::styled(
-            "Idle · no recent observed transfers",
-            theme::MUTED,
-        ));
-    }
 }
 
 fn config_list(

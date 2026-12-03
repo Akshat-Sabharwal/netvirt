@@ -293,12 +293,12 @@ impl Layout<'_> {
                 ));
             }
         }
-        let card_gap = spacing.card_gap;
+        let sibling_gap = u16::from(spacing.padding > 0);
         let mut bottom = y + own_height;
         for (index, child) in group.children.iter().enumerate() {
             // Keep the first child close to the parent contents, while retaining
             // the normal gap between sibling cards.
-            let gap = if index == 0 { 0 } else { card_gap };
+            let gap = if index == 0 { 0 } else { sibling_gap };
             let start = bottom.saturating_add(gap);
             let end = self.group(child, column, start, depth + 1, w - 2 * self.indent);
             if end == start {
@@ -565,7 +565,12 @@ impl Diagram {
                     width = width.max(title.max(spacing.width) + 2 * indent * depth as u16);
                 });
                 let end = layout.group(group, column, y, 0, width);
-                y = end.saturating_add(layout.diagram.spacing.card_gap);
+                let gap = if layout.scoped {
+                    1
+                } else {
+                    layout.diagram.spacing.card_gap
+                };
+                y = end.saturating_add(gap);
                 layout.diagram.height = layout.diagram.height.max(end);
                 card_columns.resize(layout.diagram.cards.len(), column);
             }

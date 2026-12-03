@@ -481,12 +481,92 @@ fn namespace_group_creation_runs_locally_and_prefills_a_child_name() {
 }
 
 #[test]
-fn third_pane_uses_the_missing_view_and_each_splitter_can_move_independently() {
+fn a_dragged_pane_docks_above_another_and_resizes_independently() {
     let mut fixture = Fixture::new();
-    let screen = frame(&mut fixture.app, 160, 40);
+    fixture.app.demo = true;
+    fixture.key(KeyCode::F(7));
+    frame(&mut fixture.app, 160, 43);
+    let traffic = fixture.app.workspace.focused;
+    assert_eq!(fixture.app.workspace.focused_view(), View::Traffic);
+    let from = fixture.app.hit.pane_titles[traffic].as_position();
+    let topology = fixture.app.hit.pane_frames[0];
+    let to = Position::new(topology.x + topology.width / 2, topology.y + 1);
+    mouse(
+        &mut fixture.app,
+        from,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    mouse(
+        &mut fixture.app,
+        to,
+        MouseEventKind::Drag(MouseButton::Left),
+    );
+    mouse(&mut fixture.app, to, MouseEventKind::Up(MouseButton::Left));
+    frame(&mut fixture.app, 160, 43);
+    let moved = fixture.app.hit.pane_frames[fixture.app.workspace.focused];
+    let below = fixture.app.hit.pane_frames[0];
+    let side = fixture.app.hit.pane_frames[1];
+    assert_eq!(moved.x, below.x);
+    assert_eq!(moved.width, below.width);
+    assert!(moved.bottom() < below.y && moved.right() < side.x);
+    let divider = fixture.app.hit.dividers[1];
+    let boundary = fixture.app.hit.dividers[0];
+    let grip = Position::new(divider.x + divider.width / 2, divider.y);
+    let end = Position::new(grip.x, grip.y + 3);
+    mouse(
+        &mut fixture.app,
+        grip,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    mouse(
+        &mut fixture.app,
+        end,
+        MouseEventKind::Drag(MouseButton::Left),
+    );
+    mouse(&mut fixture.app, end, MouseEventKind::Up(MouseButton::Left));
+    frame(&mut fixture.app, 160, 43);
+    assert_eq!(fixture.app.hit.dividers[0], boundary);
+    assert_eq!(fixture.app.hit.dividers[1].y, end.y);
+}
+
+#[test]
+fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
+    let mut fixture = Fixture::new();
+    fixture.app.demo = true;
+    fixture.app.pin_scope(1);
+    fixture.key(KeyCode::F(7));
+    let screen = frame(&mut fixture.app, 160, 43).join("\n");
+    assert!(screen.contains("Traffic ▾") && screen.contains("Scope blue ▾"));
+    assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
+    let tab = fixture.app.hit.traffic_scope;
     click(
         &mut fixture.app,
-        position(&screen, "+ Pane"),
+        Position::new(tab.x, tab.y),
+        MouseButton::Left,
+    );
+    fixture.key(KeyCode::End);
+    fixture.key(KeyCode::Enter);
+    assert!(
+        matches!(fixture.app.journal_scope(), CanvasFocus::Namespace { ref name, .. } if name == "orange")
+    );
+    assert!(
+        matches!(fixture.app.canvas_focus, CanvasFocus::Namespace { ref name, .. } if name == "blue")
+    );
+    fixture.key(KeyCode::Char('g'));
+    fixture.key(KeyCode::Home);
+    fixture.key(KeyCode::Enter);
+    assert!(fixture.app.traffic_scope.is_none());
+    assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
+}
+
+#[test]
+fn third_pane_uses_the_missing_view_and_each_splitter_can_move_independently() {
+    let mut fixture = Fixture::new();
+    frame(&mut fixture.app, 160, 40);
+    let edge = fixture.app.hit.pane_add[1];
+    click(
+        &mut fixture.app,
+        Position::new(edge.x, edge.y + 1),
         MouseButton::Left,
     );
     assert_eq!(
@@ -515,7 +595,7 @@ fn third_pane_uses_the_missing_view_and_each_splitter_can_move_independently() {
     fixture.key(KeyCode::Tab);
     fixture.key(KeyCode::Tab);
     assert_eq!(fixture.app.workspace.focused_view(), View::Explorer);
-    fixture.key(KeyCode::Char('P'));
+    fixture.key(KeyCode::Char('X'));
     assert_eq!(
         fixture.app.workspace.views,
         [View::Topology, View::Inspector]
@@ -610,10 +690,10 @@ fn canvas_animates_a_counter_delta_on_its_veth_only() {
     assert_eq!(screen.join("\n").matches('•').count(), 1);
     fixture.app.select_node(Node::Link("veth-host".into()));
     let inspector = inspector::describe(&fixture.app);
-    assert!(inspector.lines.iter().any(|line| {
-        let text = line.to_string();
-        text.contains('•') && text.contains("→ blue / eth-blue: 4 packets")
-    }));
+    assert!(!inspector
+        .lines
+        .iter()
+        .any(|line| line.to_string().contains("Packet activity")));
     let export = export::document(&fixture.app, 2);
     assert_eq!(export["selected"]["data"]["name"], "veth-host");
     assert_eq!(export["packet_transfers"][0]["a_to_b_packets"], 4);
