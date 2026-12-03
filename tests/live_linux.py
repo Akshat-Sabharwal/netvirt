@@ -142,10 +142,11 @@ def workspace(container):
                 terminal.keys("4")
                 screen = terminal.expect("Command output")
                 if not result:
-                    # The inspector may wrap a command across rows as its width changes.
+                    # The output pane may wrap a command across rows.
                     output = " ".join(row.split("│")[-2].strip()
                                       for row in screen.splitlines() if row.count("│") >= 2)
                     assert f"$ {preview}" in output, screen
+                terminal.keys("X")
 
             def pick(name, directions):
                 terminal.escape()
@@ -167,6 +168,7 @@ def workspace(container):
             submit("ip netns add alpha", "Command failed", "Namespace  alpha  (")
             terminal.keys("4")
             terminal.expect("Command output", "Cannot create namespace file", "exists")
+            terminal.keys("X")
             native("ip netns add beta", "ip netns add beta", "Namespace  beta  (", "Command finished")
             print("PASS error output and native command navigation")
 
@@ -175,7 +177,7 @@ def workspace(container):
             terminal.keys("Down", "Down")
             field("a0")
             terminal.keys("Down", "Left")
-            terminal.expect("◉  alpha")
+            terminal.expect("▸ alpha")
             submit("ip link add name b0 netns beta type veth peer name a0 netns alpha")
 
             action(("s", "Set"), 0, 0, "Set link state")
@@ -232,7 +234,7 @@ def workspace(container):
                 sleep(0.4)
                 ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
                 terminal.expect("OUT ICMP", "IN ICMP")
-                terminal.keys("/", "C-u")
+                terminal.keys("F5", "C-u")
                 for prefix in ("obs", "beta/b", "typ", "icm", "direc", "ou"):
                     terminal.text(prefix)
                     terminal.keys("Tab")
@@ -257,10 +259,10 @@ def workspace(container):
                 sleep(0.4)
                 ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
                 terminal.expect("OUT ICMP", "IN ICMP")
-                terminal.keys("F2", "/", "C-u")
+                terminal.keys("F2", "F5", "C-u")
                 terminal.text("from=beta/b0 to=alpha/a0 type=ICMP direction=out after=2020-01-01 before=2099-01-01")
                 terminal.keys("Enter", "F3")
-                terminal.expect("Sort: Oldest", "OUT ICMP", absent=("IN ICMP",))
+                terminal.expect("F3 Oldest", "OUT ICMP", absent=("IN ICMP",))
                 terminal.keys("Enter")
                 terminal.expect("Link type 1")
                 terminal.keys("Tab")
@@ -297,7 +299,10 @@ def workspace(container):
 
             terminal.keys("-")
             terminal.expect("90%", "Inspector ▾")
-            terminal.click("[+]")
+            zoom_row = terminal.location("[Fit]")[1]
+            zoom_line = terminal.screen().splitlines()[zoom_row - 1]
+            zoom_column = zoom_line.index("[+]") + 2
+            terminal.text(f"\x1b[<0;{zoom_column};{zoom_row}M\x1b[<0;{zoom_column};{zoom_row}m")
             terminal.expect("100%")
             terminal.click("[Fit]")
             terminal.expect("╭ current", "╭ alpha", "╭ beta")
@@ -326,6 +331,8 @@ def workspace(container):
             terminal.expect("Namespace  current  (")
             pick("beta", ["Down", "Down"])
             terminal.keys("0")
+            terminal.expect("Scope beta ▾", "No descendant namespaces", absent=("╭ alpha",))
+            terminal.click("[All]")
             terminal.expect("╭ beta", absent=("•",))
             ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
             terminal.expect("•", timeout=4)
@@ -354,8 +361,13 @@ def workspace(container):
             if tcpdump_available:
                 terminal.keys("F7")
                 terminal.expect("Journal on · 2 namespace listeners")
-                terminal.keys("/", "C-u")
-                terminal.text("observed=beta.workload/lo type=ICMP")
+                terminal.keys("/", "C-x")
+                terminal.expect("Filter packets", "Protocol", "Direction")
+                terminal.text("ICMP")
+                terminal.keys("Down", "Down", "Down")
+                terminal.text("beta.workload/l")
+                terminal.keys("Tab")
+                terminal.expect("beta.workload/lo")
                 terminal.keys("Enter")
                 ip("-n", "beta.workload", "link", "set", "lo", "up")
                 ip("netns", "exec", "beta.workload", "ping", "-n", "-c", "2", "-i", "0.2", "-W", "1", "127.0.0.1")
@@ -443,6 +455,7 @@ def workspace(container):
                 submit(f"ip netns exec beta ping -n -c 1 -W 2 -- {target}", "Command finished")
                 terminal.keys("4")
                 terminal.expect("1 received")
+                terminal.keys("X")
 
             action(("s", "Set"), 2, 0, "Replace route")
             terminal.keys("Down")
@@ -459,6 +472,7 @@ def workspace(container):
             native("ip -4 route get 198.51.100.1", "ip -n beta -4 route get 198.51.100.1")
             terminal.keys("4")
             terminal.expect("Command output", "table 77", "dev b0")
+            terminal.keys("X")
             print("PASS IPv4 and IPv6 probes, route replacement, policy rules and kernel lookup")
 
             action(("d", "Remove"), 0, 0, "Delete namespace")

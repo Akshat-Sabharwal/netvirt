@@ -200,10 +200,17 @@ fn roomy_action_forms_space_fields_help_controls_and_preview() {
     assert_eq!(buffer[(field.x - 2, field.y)].symbol(), " ");
     assert_eq!(buffer[(field.x - 1, field.y)].symbol(), " ");
     assert_eq!(hits.run.x, hits.back.right() + 2);
-    assert_eq!(hits.back.y - field.y, 4);
-    assert_eq!(buffer[(field.x - 4, hits.back.y + 1)].symbol(), "╰");
-    assert_eq!(buffer[(field.x - 4, hits.back.y + 2)].symbol(), " ");
-    assert_eq!(buffer[(field.x - 4, hits.back.y + 3)].symbol(), "╭");
+    assert_eq!(hits.choices.len(), 5);
+    assert!(hits.choices.windows(2).all(|entries| {
+        let (first, second) = (entries[0].0, entries[1].0);
+        first.x == second.x && first.y + 1 == second.y
+    }));
+    assert!(hits.back.y > hits.choices.last().unwrap().0.bottom());
+    let bottom = (hits.back.y + 1..hits.back.y + 4)
+        .find(|y| buffer[(field.x - 4, *y)].symbol() == "╰")
+        .unwrap();
+    assert_eq!(buffer[(field.x - 4, bottom + 1)].symbol(), " ");
+    assert_eq!(buffer[(field.x - 4, bottom + 2)].symbol(), "╭");
 }
 
 #[test]

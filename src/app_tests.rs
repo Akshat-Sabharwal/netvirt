@@ -131,9 +131,11 @@ fn canvas_zoom_changes_spacing_keeps_click_targets_and_fits_the_full_demo() {
     );
     let compact = frame(&mut fixture.app, 132, 36);
     assert_eq!(fixture.app.diagram.zoom.percent(), 50);
+    let zoom_row = position(&compact, "[Fit]").y;
+    let zoom_in = position(&compact[usize::from(zoom_row)..], "[+]");
     click(
         &mut fixture.app,
-        position(&compact, "[+]"),
+        Position::new(zoom_in.x, zoom_row),
         MouseButton::Left,
     );
     assert_eq!(fixture.app.diagram.zoom.percent(), 60);
@@ -387,7 +389,7 @@ fn blank_canvas_exposes_child_endpoints_and_the_chosen_namespace_runs_the_action
     fixture.deliver(Done::Snapshot(snapshot));
     fixture
         .app
-        .open_namespace_choice(Some(namespaces::Choice::Namespace(3)), true);
+        .open_namespace_choice(Some(namespaces::Choice::Namespace(3)));
     frame(&mut fixture.app, 160, 45);
     let canvas = fixture.app.hit.canvas;
     click(
@@ -428,7 +430,7 @@ fn blank_canvas_exposes_child_endpoints_and_the_chosen_namespace_runs_the_action
         ]
     );
     assert!(matches!(fixture.app.mode, Mode::Normal));
-    assert!(!fixture.app.show_output);
+    assert!(!fixture.app.workspace.views.contains(&View::Output));
 }
 
 #[test]
@@ -537,7 +539,7 @@ fn a_dragged_pane_docks_above_another_and_resizes_independently() {
 fn pane_buttons_offer_a_view_picker_and_close_without_resizing() {
     let mut fixture = Fixture::new();
     let screen = frame(&mut fixture.app, 160, 40).join("\n");
-    assert!(screen.contains("[+ Add]  [× Close]"));
+    assert!(screen.contains("[+]  [×]"));
     let add = fixture.app.hit.pane_add[1];
     let close = fixture.app.hit.pane_close[1];
     assert!(add.width > 1 && close.width > 1);
@@ -739,13 +741,14 @@ fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
     let screen = frame(&mut fixture.app, 160, 43).join("\n");
     assert!(screen.contains("Traffic ▾") && screen.contains("Scope blue ▾"));
     assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
-    let tab = fixture.app.hit.traffic_scope;
+    let tab = fixture.app.hit.pane_scopes[View::Traffic as usize];
     click(
         &mut fixture.app,
         Position::new(tab.x, tab.y),
         MouseButton::Left,
     );
     fixture.key(KeyCode::End);
+    fixture.key(KeyCode::Char(' '));
     fixture.key(KeyCode::Enter);
     assert!(
         matches!(fixture.app.journal_scope(), CanvasFocus::Namespace { ref name, .. } if name == "orange")
@@ -774,6 +777,58 @@ fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
     );
     assert!(fixture.app.traffic_component().is_none());
     assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
+}
+
+#[test]
+fn pane_scope_defaults_to_shared_and_preserves_explicit_overrides() {
+    let mut fixture = Fixture::new();
+    fixture.app.demo = true;
+    fixture.key(KeyCode::F(7));
+    fixture.key(KeyCode::Char('g'));
+    fixture.key(KeyCode::End);
+    fixture.key(KeyCode::Enter);
+    for view in [
+        View::Topology,
+        View::Traffic,
+        View::Explorer,
+        View::Inspector,
+    ] {
+        assert_eq!(fixture.app.pane_scope(view).name(), "orange");
+    }
+    let blue = fixture
+        .app
+        .scope_choices()
+        .iter()
+        .position(|(scope, _)| scope.as_ref().is_some_and(|scope| scope.name() == "blue"))
+        .unwrap();
+    fixture.app.open_pane_scope(View::Inspector);
+    fixture.app.select_pane_scope(View::Inspector, blue, true);
+    assert_eq!(fixture.app.pane_scope(View::Inspector).name(), "blue");
+    assert_eq!(fixture.app.pane_scope(View::Topology).name(), "orange");
+    assert_eq!(fixture.app.pane_namespace(View::Inspector), 1);
+    fixture.app.select_scope(1, Some("eth-blue".into()));
+    assert!(fixture.app.traffic_component().is_none());
+    fixture.app.select_pane_scope(View::Inspector, 0, false);
+    assert_eq!(fixture.app.pane_scope(View::Inspector).name(), "orange");
+}
+
+#[test]
+fn raw_command_completion_is_a_clickable_column_and_does_not_run() {
+    let mut fixture = Fixture::new();
+    fixture.key(KeyCode::Char(':'));
+    fixture.type_text("ip ");
+    frame(&mut fixture.app, 110, 34);
+    let entries = &fixture.app.hit.command_choices;
+    assert!(
+        entries.len() > 1
+            && entries.windows(2).all(|entries| {
+                entries[0].0.x == entries[1].0.x && entries[0].0.y + 1 == entries[1].0.y
+            })
+    );
+    let (row, value) = entries[1].clone();
+    click(&mut fixture.app, row.as_position(), MouseButton::Left);
+    assert!(matches!(&fixture.app.mode, Mode::Command(input) if input == &value));
+    assert!(fixture.commands.try_recv().is_err());
 }
 
 #[test]
@@ -1068,7 +1123,7 @@ fn pane_picker_replaces_or_swaps_views_and_keeps_selection() {
     fixture.key(KeyCode::Char('4'));
     assert_eq!(
         fixture.app.workspace.views,
-        [View::Topology, View::Explorer, View::Inspector]
+        [View::Topology, View::Explorer, View::Output]
     );
 }
 
@@ -1187,10 +1242,10 @@ fn failed_guided_actions_leave_the_workspace_and_output_available() {
     assert_eq!(fixture.app.scope().name, "blue");
     assert!(matches!(fixture.app.mode, Mode::Normal));
     assert!(fixture.app.status.contains("Command failed"));
-    assert!(!fixture.app.show_output);
+    assert!(!fixture.app.workspace.views.contains(&View::Output));
     fixture.key(KeyCode::Char('4'));
     assert!(matches!(fixture.app.mode, Mode::Normal));
-    assert!(fixture.app.show_output);
+    assert_eq!(fixture.app.workspace.focused_view(), View::Output);
     assert!(frame(&mut fixture.app, 112, 32)
         .join("\n")
         .contains("file exists"));
@@ -1252,7 +1307,7 @@ fn external_namespace_removal_closes_a_stale_scope_bound_editor() {
 #[test]
 fn refresh_preserves_picker_highlight_when_namespace_order_changes() {
     let mut fixture = Fixture::new();
-    fixture.app.open_picker(false);
+    fixture.app.open_picker();
     fixture.key(KeyCode::Down);
     assert_eq!(fixture.app.snapshot.scopes[fixture.app.picker].name, "blue");
     let mut updated = model::demo();
@@ -1570,11 +1625,11 @@ fn native_command_completion_keeps_the_workspace_and_clears_busy() {
     fixture.refreshes.try_recv().unwrap();
     fixture.deliver(Done::Snapshot(model::demo()));
     assert!(matches!(fixture.app.mode, Mode::Normal));
-    assert!(!fixture.app.show_output);
+    assert!(!fixture.app.workspace.views.contains(&View::Output));
     assert!(!fixture.app.busy);
     assert_eq!(fixture.app.status, "Command finished");
     fixture.key(KeyCode::Char('4'));
-    assert!(fixture.app.show_output);
+    assert_eq!(fixture.app.workspace.focused_view(), View::Output);
     assert_eq!(fixture.app.output, "link output");
 }
 

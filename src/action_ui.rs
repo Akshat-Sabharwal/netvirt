@@ -207,10 +207,19 @@ impl Wizard {
             let explicit = key.code == KeyCode::Null
                 || (key.code == KeyCode::Char(' ')
                     && key.modifiers.contains(KeyModifiers::CONTROL));
-            if explicit || key.code == KeyCode::Tab {
+            if explicit
+                || key.code == KeyCode::Tab
+                    && form.fields.get(form.field).is_some_and(|field| {
+                        field.input.is_text() && !form.values[form.field].is_empty()
+                    })
+            {
                 let suggestions = form_suggestions(form, scope, scopes, explicit);
+                let exact = form
+                    .choices_in(scope, scopes)
+                    .iter()
+                    .any(|(value, _)| value == &form.values[form.field]);
                 if let Some(value) = form.values.get_mut(form.field) {
-                    if (explicit || !suggestions.is_empty())
+                    if (explicit || !exact && !suggestions.is_empty())
                         && self.completion.apply(value, |_| suggestions)
                     {
                         return Next::Stay;
@@ -307,11 +316,13 @@ impl Wizard {
         {
             if let Stage::Options(form) = &mut self.stage {
                 form.values[form.field].clone_from(value);
+                self.completion.reset();
             }
         } else if let Some((_, index)) = hits.rows.iter().find(|(area, _)| area.contains(position))
         {
             if let Stage::Options(form) = &mut self.stage {
                 form.field = *index;
+                self.completion.reset();
             } else {
                 self.cursor = *index;
                 return self.activate(scope, scopes, link);
@@ -346,9 +357,6 @@ fn form_suggestions(
         return Vec::new();
     };
     let prefix = &form.values[form.field];
-    if !explicit && prefix.is_empty() {
-        return Vec::new();
-    }
     let namespace = form
         .fields
         .iter()
@@ -363,9 +371,6 @@ fn form_suggestions(
     let choices = form.choices_in(scope, scopes);
     if !choices.is_empty() {
         let exact = choices.iter().any(|(value, _)| value == prefix);
-        if exact && !explicit {
-            return Vec::new();
-        }
         return choices
             .into_iter()
             .filter(|(value, label)| {
@@ -387,11 +392,76 @@ fn form_suggestions(
                 .flat_map(|link| link.addresses.iter().cloned())
                 .collect()
         }
+        "CIDR address" => completion::addresses(scoped(), true),
         "Gateway · optional" => namespace
             .routes
             .iter()
             .filter_map(|route| route["gateway"].as_str().map(str::to_owned))
             .collect(),
+        "Priority" => namespace
+            .rules
+            .iter()
+            .filter_map(|rule| rule["priority"].as_u64().map(|n| n.to_string()))
+            .chain(["100".into(), "1000".into()])
+            .collect(),
+        "Metric · optional" => namespace
+            .routes
+            .iter()
+            .filter_map(|route| route["metric"].as_u64().map(|n| n.to_string()))
+            .chain(["100".into(), "1000".into()])
+            .collect(),
+        "VLAN ID" => namespace
+            .links
+            .iter()
+            .filter_map(|link| {
+                link.raw["linkinfo"]["info_data"]["id"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+            })
+            .chain(["10".into(), "20".into(), "100".into()])
+            .collect(),
+        "Packet count" => (1..=10).map(|n| n.to_string()).collect(),
+        "MTU bytes" => namespace
+            .links
+            .iter()
+            .filter_map(|link| link.raw["mtu"].as_u64().map(|mtu| mtu.to_string()))
+            .chain(["1500".into(), "9000".into()])
+            .collect(),
+        "Alias" => namespace
+            .links
+            .iter()
+            .filter_map(|link| link.alias.clone())
+            .chain(["uplink", "internal", "peer"].map(String::from))
+            .collect(),
+        "Interface name" | "Endpoint name" | "Peer name" | "New name" => {
+            let stem = match form.action {
+                Action::CreateBridge => "br",
+                Action::CreateVlan => "vlan",
+                Action::CreateDummy => "dummy",
+                _ => "veth",
+            };
+            let stem = if prefix.is_empty() || prefix.ends_with(|ch: char| ch.is_ascii_digit()) {
+                stem
+            } else {
+                prefix
+            };
+            (0..8)
+                .map(|n| format!("{stem}{n}"))
+                .filter(|name| {
+                    name.len() <= 15
+                        && scopes
+                            .iter()
+                            .all(|scope| scope.links.iter().all(|link| link.name != *name))
+                })
+                .collect()
+        }
+        "Namespace name" | "Group name" => {
+            let stem = if prefix.is_empty() { "lab" } else { prefix };
+            (1..=5)
+                .map(|n| format!("{stem}{n}"))
+                .filter(|name| scopes.iter().all(|scope| scope.name != *name))
+                .collect()
+        }
         "Source · optional" => completion::addresses(scoped(), false),
         "Table" | "Table · optional" => completion::routing_tables(scoped()),
         "Source selector" | "Destination selector" => {
@@ -413,7 +483,15 @@ fn form_suggestions(
         }
         _ => Vec::new(),
     };
-    completion::candidates(prefix, values, str::to_owned)
+    completion::candidates(
+        if explicit && values.contains(prefix) {
+            ""
+        } else {
+            prefix
+        },
+        values,
+        str::to_owned,
+    )
 }
 
 fn cycle(form: &mut Form, scope: &Scope, scopes: &[&Scope], direction: i32) {
@@ -512,18 +590,31 @@ pub(super) fn render(
         .wrap(Wrap { trim: true })
         .style(theme::MUTED);
     let context_height = context.line_count(content_width).clamp(1, 2) as u16;
-    let suggestions = match &wizard.stage {
-        Stage::Options(form) => completion::hint(&form_suggestions(form, scope, scopes, false)),
-        _ => None,
+    let (suggestions, selected_suggestion) = match &wizard.stage {
+        Stage::Options(form) => form
+            .values
+            .get(form.field)
+            .map_or((Vec::new(), 0), |value| {
+                let suggestions = wizard
+                    .completion
+                    .active(value)
+                    .map(<[_]>::to_vec)
+                    .unwrap_or_else(|| form_suggestions(form, scope, scopes, false));
+                let selected = wizard
+                    .completion
+                    .selected(value)
+                    .or_else(|| suggestions.iter().position(|choice| &choice.value == value))
+                    .unwrap_or(0);
+                (suggestions, selected)
+            }),
+        _ => (Vec::new(), 0),
     };
-    let hint = if let Some(hint) = suggestions {
-        Some(Line::styled(hint, theme::MUTED))
-    } else if let Some((_, Some(error), _)) = &preview {
+    let hint = if let Some((_, Some(error), _)) = &preview {
         Some(Line::styled(error, Style::default().fg(theme::ERROR)))
     } else if matches!(&wizard.stage, Stage::Options(form) if form.fields.len() > 1 || !form.choices_in(scope, scopes).is_empty())
     {
         Some(Line::styled(
-            "Tab completes or moves · Ctrl-Space shows values · ← / → changes a choice",
+            "↑ / ↓ fields · Tab completes text · Ctrl-Space or click chooses a value",
             theme::MUTED,
         ))
     } else {
@@ -542,9 +633,8 @@ pub(super) fn render(
             (2 * count + count.saturating_sub(1), 0)
         }
         Stage::Options(form) => {
-            let choices = choice_bounds(&form.choices_in(scope, scopes), content_width);
             let fields = form.fields.len() as u16;
-            let choices_height = choices.last().map_or(0, |choice| choice.bottom().min(3));
+            let choices_height = suggestions.len().min(5) as u16;
             let help_height = u16::from(fields > 0);
             (
                 fields + choices_height + help_height,
@@ -642,7 +732,14 @@ pub(super) fn render(
             }
         }
         Stage::Options(form) => {
-            options(frame, body, form, scope, scopes, space_body, &mut hits);
+            options(
+                frame,
+                body,
+                form,
+                (&suggestions, selected_suggestion),
+                space_body,
+                &mut hits,
+            );
         }
     }
     let back = if matches!(wizard.stage, Stage::Resources(_)) {
@@ -686,23 +783,6 @@ fn tile_columns(width: u16, columns: usize) -> (u16, u16) {
     let columns = columns as u16;
     let gap = u16::from(width / columns >= 23);
     (gap, (width - gap * (columns - 1)) / columns)
-}
-
-fn choice_bounds(choices: &[(String, String)], width: u16) -> Vec<Rect> {
-    let (mut x, mut y) = (0u16, 0u16);
-    choices
-        .iter()
-        .map(|(_, label)| {
-            let chip = (Line::raw(label).width() + 3).min(usize::from(width)) as u16;
-            if x > 0 && chip > width - x {
-                x = 0;
-                y = y.saturating_add(1);
-            }
-            let bounds = Rect::new(x, y, chip, 1);
-            x = (x + chip).saturating_add(3).min(width);
-            bounds
-        })
-        .collect()
 }
 
 fn grid(
@@ -753,26 +833,21 @@ fn options(
     frame: &mut Frame,
     area: Rect,
     form: &Form,
-    scope: &Scope,
-    scopes: &[&Scope],
+    suggestions: (&[Candidate], usize),
     spaced: bool,
     hits: &mut HitAreas,
 ) {
     let Some(active) = form.fields.get(form.field) else {
         return;
     };
-    let choices = form.choices_in(scope, scopes);
-    let bounds = choice_bounds(&choices, area.width);
+    let (choices, selected) = suggestions;
     let has_help = area.height > if choices.is_empty() { 1 } else { 2 };
     let help_gap = u16::from(spaced && has_help);
     let choice_gap = u16::from(spaced && !choices.is_empty());
-    let choice_rows = bounds
-        .last()
-        .map_or(0, |choice| choice.bottom().min(3))
-        .min(
-            area.height
-                .saturating_sub(1 + u16::from(has_help) + help_gap + choice_gap),
-        );
+    let choice_rows = (choices.len().min(5) as u16).min(
+        area.height
+            .saturating_sub(1 + u16::from(has_help) + help_gap + choice_gap),
+    );
     let fields_height = area
         .height
         .saturating_sub(u16::from(has_help) + choice_rows + help_gap + choice_gap);
@@ -846,31 +921,13 @@ fn options(
 
     let first_choice_row =
         area.y + (hits.rows.len() as u16 * stride).saturating_sub(stride - 1) + choice_gap;
-    let value = &form.values[form.field];
-    let selected = choices
-        .iter()
-        .position(|(choice, _)| choice == value)
-        .unwrap_or(0);
-    let selected_row = bounds.get(selected).map_or(0, |bounds| bounds.y);
-    let first = selected_row.saturating_sub(choice_rows.saturating_sub(1));
-    for ((choice, label), chip) in choices.into_iter().zip(bounds) {
-        if chip.y < first || chip.y >= first + choice_rows {
-            continue;
-        }
-        let enabled = &choice == value;
-        let line = Line::styled(
-            format!("{}  {label}", if enabled { "◉" } else { "○" }),
-            highlight(enabled),
-        );
-        let bounds = Rect::new(
-            area.x + chip.x,
-            first_choice_row + chip.y - first,
-            chip.width,
-            1,
-        );
-        frame.render_widget(line, bounds);
-        hits.choices.push((bounds, choice));
-    }
+    let menu = Rect::new(
+        area.x + label_width,
+        first_choice_row,
+        area.width - label_width,
+        choice_rows,
+    );
+    hits.choices = completion::menu(frame, menu, choices, selected);
 }
 
 fn window(selected: usize, height: usize) -> usize {

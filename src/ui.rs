@@ -17,9 +17,13 @@ pub(super) struct HitAreas {
     pub theme_swatches: [Rect; theme::SWATCHES.len()],
     pub theme_presets: [Rect; 3],
     pub shortcuts: Rect,
-    pub traffic_scope: Rect,
+    pub pane_scopes: [Rect; View::ALL.len()],
+    pub scope_mode: Rect,
     pub traffic_source: Rect,
     pub traffic_export: Rect,
+    pub traffic_filter: Rect,
+    pub traffic_selection: Rect,
+    pub packets: crate::packet_ui::HitAreas,
     pub traffic_first: usize,
     pub tour_button: Rect,
     pub tour: tour::HitAreas,
@@ -27,21 +31,19 @@ pub(super) struct HitAreas {
     pub command: Rect,
     pub command_run: Rect,
     pub command_cancel: Rect,
-    pub output: Rect,
-    pub export: Rect,
+    pub command_choices: Vec<(Rect, String)>,
     pub explorer: Rect,
     pub workspace: Rect,
-    pub pane_bodies: [Rect; 4],
-    pub pane_titles: [Rect; 4],
-    pub pane_frames: [Rect; 4],
-    pub pane_add: [Rect; 4],
-    pub pane_close: [Rect; 4],
+    pub pane_bodies: [Rect; View::ALL.len()],
+    pub pane_titles: [Rect; View::ALL.len()],
+    pub pane_frames: [Rect; View::ALL.len()],
+    pub pane_add: [Rect; View::ALL.len()],
+    pub pane_close: [Rect; View::ALL.len()],
     pub layout: Rect,
     pub layout_first: usize,
     pub dividers: Vec<Rect>,
     pub canvas: Rect,
     pub canvas_focus: Rect,
-    pub topology_scope: Rect,
     pub shortcuts_max_scroll: usize,
     pub shortcuts_page: u16,
     zoom_buttons: [Rect; 3],
@@ -121,9 +123,13 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     match &app.mode {
         Mode::Normal | Mode::Theme { .. } | Mode::MovePane { .. } => {}
         Mode::LayoutPicker { cursor } => layout_picker(f, app, overlay, *cursor),
-        Mode::TrafficScope { cursor } => traffic_scope_picker(f, app, overlay, *cursor),
+        Mode::PaneScope {
+            view,
+            cursor,
+            local,
+        } => scope_picker(f, app, overlay, *view, *cursor, *local),
         Mode::PanePicker { pane, item, add } => pane_picker(f, app, overlay, *pane, *item, *add),
-        Mode::NamespacePicker { topology } => namespace_picker(f, app, overlay, *topology),
+        Mode::NamespacePicker => namespace_picker(f, app, overlay),
         Mode::Shortcuts { scroll } => shortcuts(f, app, overlay, *scroll),
         Mode::Tour(state) => app.hit.tour = tour::render(f, overlay, state),
         Mode::Actions(wizard) => {
@@ -175,22 +181,16 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             );
         }
         Mode::Command(cmd) => {
-            let scopes = app
-                .snapshot
-                .scopes
-                .iter()
-                .filter(|scope| app.canvas_focus.contains(scope))
-                .collect::<Vec<_>>();
-            let candidates = app
-                .completion
-                .active(cmd)
-                .map(crate::completion::hint)
-                .unwrap_or_else(|| {
-                    crate::completion::hint(&crate::completion::native(cmd, s, &scopes))
-                });
-            let (run, cancel) = native_command(f, overlay, s, cmd, candidates);
+            let choices = app.command_candidates(cmd);
+            let selected = app
+                .command_choice
+                .or_else(|| app.completion.selected(cmd))
+                .unwrap_or(0);
+            let (run, cancel, choices) =
+                native_command(f, overlay, app.command_scope(), cmd, (&choices, selected));
             app.hit.command_run = run;
             app.hit.command_cancel = cancel;
+            app.hit.command_choices = choices;
         }
     }
     app.palette.recolor(f.buffer_mut());
@@ -327,11 +327,7 @@ fn draw_workspace(
             continue;
         }
         let view = app.workspace.views[index];
-        let (add_label, close_label, gap) = match bounds.width {
-            55.. => ("[+ Add]", "[× Close]", 2),
-            36.. => ("[ + ]", "[ × ]", 2),
-            _ => ("[+]", "[×]", 1),
-        };
+        let (add_label, close_label, gap) = ("[+]", "[×]", if bounds.width >= 36 { 2 } else { 1 });
         let add_width = if can_add {
             Line::raw(add_label).width() as u16
         } else {
@@ -347,7 +343,7 @@ fn draw_workspace(
         let label = match view {
             View::Topology if free < 21 => "Topo",
             View::Explorer if free < 22 => "Explorer",
-            View::Inspector if app.show_output && free >= 20 => "Command output",
+            View::Output if free < 20 => "Output",
             _ => view.label(),
         };
         let title = format!(" ⠿ {label} ▾ ");
@@ -358,17 +354,19 @@ fn draw_workspace(
             title_width,
             bounds.height.min(1),
         );
-        let title = if view == View::Topology {
+        let title = if matches!(view, View::Topology | View::Explorer | View::Inspector) {
             let remaining = free.saturating_sub(title_width);
-            let scope = app.canvas_scope_name().unwrap_or("All");
+            let scope = app.pane_scope(view).name();
             let full = format!("Scope {scope} ▾ ");
             let tab = if Line::raw(&full).width() <= usize::from(remaining) {
                 full
-            } else {
+            } else if remaining >= 7 {
                 "Scope ▾".into()
+            } else {
+                String::new()
             };
             let width = (Line::raw(&tab).width() as u16).min(remaining);
-            app.hit.topology_scope = Rect::new(
+            app.hit.pane_scopes[view as usize] = Rect::new(
                 app.hit.pane_titles[index].right(),
                 bounds.y,
                 width,
@@ -392,6 +390,7 @@ fn draw_workspace(
             View::Explorer => draw_explorer(f, app, body),
             View::Inspector => draw_inspector(f, app, body),
             View::Traffic => draw_traffic(f, app, body),
+            View::Output => draw_output(f, app, body),
         }
         if controls + 2 <= bounds.width && bounds.height >= 2 {
             let mut x = bounds.right() - 1;
@@ -556,20 +555,15 @@ fn draw_traffic(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         return;
     }
     let mut x = area.x;
-    let scope = app.traffic_scope.as_ref().map_or_else(
-        || app.canvas_scope_name().unwrap_or("All"),
-        |scope| match scope {
-            CanvasFocus::Overview => "All",
-            CanvasFocus::Namespace { name, .. } | CanvasFocus::Group(name) => name,
-        },
-    );
+    let scope = app.pane_scope(View::Traffic).name();
     let tab = format!("Scope {scope} ▾ ");
     let label = if Line::raw(&tab).width() + 16 <= usize::from(area.width) {
         tab.as_str()
     } else {
         "Scope ▾ "
     };
-    app.hit.traffic_scope = toolbar_item(f, area, &mut x, label, theme::FOCUSED);
+    app.hit.pane_scopes[View::Traffic as usize] =
+        toolbar_item(f, area, &mut x, label, theme::FOCUSED);
     let source = match (app.traffic_manual, area.width < 25) {
         (true, true) => "Log ",
         (false, true) => "Cap ",
@@ -577,16 +571,19 @@ fn draw_traffic(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         (false, false) => "Capture ",
     };
     app.hit.traffic_source = toolbar_item(f, area, &mut x, source, theme::HEADING);
-    app.hit.traffic_export = toolbar_item(f, area, &mut x, "Export", theme::HEADING);
+    app.hit.traffic_filter = toolbar_item(f, area, &mut x, "Filter ", theme::HEADING);
+    app.hit.traffic_export = toolbar_item(f, area, &mut x, "Export ", theme::HEADING);
     if !app.traffic_manual {
         if let Some(component) = app.traffic_component() {
-            toolbar_item(
+            app.hit.traffic_selection = toolbar_item(
                 f,
                 area,
                 &mut x,
                 &format!("  • {}", component.label()),
                 theme::FOCUSED,
             );
+        } else if !app.traffic_follow_selection {
+            app.hit.traffic_selection = toolbar_item(f, area, &mut x, " Scope only ", theme::MUTED);
         }
     }
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
@@ -599,24 +596,45 @@ fn draw_traffic(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             Some(&app.packet_journal),
         )
     };
-    crate::packet_ui::render(f, body, browser, history, journal, &app.snapshot.scopes);
+    app.hit.packets =
+        crate::packet_ui::render(f, body, browser, history, journal, &app.snapshot.scopes);
 }
 
-fn traffic_scope_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, cursor: usize) {
-    let choices = app.traffic_scopes();
+fn scope_picker(
+    f: &mut ratatui::Frame,
+    app: &mut App,
+    area: Rect,
+    view: View,
+    cursor: usize,
+    local: bool,
+) {
+    let choices = app.scope_choices();
     let rect = scope_dropdown(
         area,
-        app.hit.traffic_scope,
-        35,
-        (choices.len() + 2).min(21) as u16,
+        app.hit.pane_scopes[view as usize],
+        43,
+        (choices.len() + 3).min(22) as u16,
     );
-    let border = panel(" Traffic scope ", true).padding(Padding::horizontal(1));
-    let rows = border.inner(rect);
+    let border = panel(format!(" {} scope ", view.label()), true).padding(Padding::horizontal(1));
+    let inner = border.inner(rect);
+    let [mode, rows] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
     app.hit.popup_rows = rows;
+    app.hit.scope_mode = mode;
     let first = cursor.saturating_sub(usize::from(rows.height.saturating_sub(1)));
     app.hit.traffic_first = first;
     f.render_widget(Clear, rect);
     f.render_widget(border, rect);
+    f.render_widget(
+        Line::styled(
+            if local {
+                "[ This pane only · Space ]"
+            } else {
+                "[ All linked panes · Space ]"
+            },
+            theme::FOCUSED,
+        ),
+        mode,
+    );
     for (offset, (_, label)) in choices
         .iter()
         .skip(first)
@@ -710,7 +728,7 @@ fn canvas_toolbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let narrow_route = area.width < 50 && matches!(app.selected, crate::explorer::Node::Route(_));
     let scope_control = if area.width < 29 || narrow_route {
         ""
-    } else if matches!(app.canvas_focus, CanvasFocus::Overview) {
+    } else if matches!(app.topology_focus(), CanvasFocus::Overview) {
         " [Focus]"
     } else {
         " [All]"
@@ -733,7 +751,7 @@ fn canvas_toolbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             let name = route["dst"].as_str().unwrap_or("default");
             Line::styled(format!("Route {name}"), theme::FOCUSED)
         }),
-        _ => match &app.canvas_focus {
+        _ => match app.topology_focus() {
             CanvasFocus::Overview => None,
             CanvasFocus::Namespace { .. } => app
                 .canvas_scope_name()
@@ -764,19 +782,37 @@ fn canvas_toolbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_explorer(f: &mut ratatui::Frame, app: &mut App, rows: Rect) {
+    let index = app.pane_namespace(View::Explorer);
+    let focus = app.pane_scope(View::Explorer).clone();
+    if !focus.contains(&app.snapshot.scopes[index]) {
+        f.render_widget(
+            Line::styled("No namespaces in this scope", theme::MUTED),
+            rows,
+        );
+        return;
+    }
     app.hit.explorer = rows;
-    let selected = app.explorer_index();
+    let alternate;
+    let (entries, selected) = if index == app.ns {
+        (&app.explorer, app.explorer_index())
+    } else {
+        alternate = crate::explorer::rows(
+            &app.snapshot,
+            &app.snapshot.scopes[index],
+            &super::default_collapsed(),
+            &app.folders.names,
+            &focus,
+        );
+        (&alternate, 0)
+    };
     let lines = usize::from(rows.height);
-    app.explorer_scroll = app
-        .explorer_scroll
-        .min(app.explorer.len().saturating_sub(lines));
+    app.explorer_scroll = app.explorer_scroll.min(entries.len().saturating_sub(lines));
     if selected < app.explorer_scroll {
         app.explorer_scroll = selected;
     } else if lines > 0 && selected >= app.explorer_scroll + lines {
         app.explorer_scroll = selected + 1 - lines;
     }
-    for (offset, row) in app
-        .explorer
+    for (offset, row) in entries
         .iter()
         .skip(app.explorer_scroll)
         .take(lines)
@@ -784,7 +820,7 @@ fn draw_explorer(f: &mut ratatui::Frame, app: &mut App, rows: Rect) {
     {
         let rect = Rect::new(rows.x, rows.y + offset as u16, rows.width, 1);
         let mut line = row.line.clone();
-        if !app.canvas_deselected && row.node == app.selected {
+        if index == app.ns && !app.canvas_deselected && row.node == app.selected {
             f.render_widget(Block::default().style(theme::SELECTED), rect);
             line = line.style(theme::SELECTED);
         }
@@ -793,25 +829,36 @@ fn draw_explorer(f: &mut ratatui::Frame, app: &mut App, rows: Rect) {
 }
 
 fn draw_inspector(f: &mut ratatui::Frame, app: &mut App, viewport: Rect) {
-    let (text, route_rows) = if app.show_output {
-        let lines = if app.output.is_empty() {
-            vec![Line::styled("No command output yet", theme::MUTED)]
+    let index = app.pane_namespace(View::Inspector);
+    let scope = app.pane_scope(View::Inspector);
+    let (text, route_rows) =
+        if app.canvas_deselected && index == app.ns && app.inspector_override.is_none() {
+            (
+                vec![Line::styled("Select a component to inspect", theme::MUTED)],
+                Vec::new(),
+            )
         } else {
-            app.output
-                .lines()
-                .map(|line| Line::raw(line.to_string()))
-                .collect()
+            let details = if let CanvasFocus::Group(name) = scope {
+                if index != app.ns || !scope.contains(app.scope()) {
+                    crate::inspector::describe_in(
+                        app,
+                        &app.snapshot.scopes[index],
+                        &crate::explorer::Node::NamespaceGroup(name.clone()),
+                    )
+                } else {
+                    crate::inspector::describe(app)
+                }
+            } else if index == app.ns {
+                crate::inspector::describe(app)
+            } else {
+                crate::inspector::describe_in(
+                    app,
+                    &app.snapshot.scopes[index],
+                    &crate::explorer::Node::Namespace,
+                )
+            };
+            (details.lines, details.route_rows)
         };
-        (lines, Vec::new())
-    } else if app.canvas_deselected {
-        (
-            vec![Line::styled("Select a component to inspect", theme::MUTED)],
-            Vec::new(),
-        )
-    } else {
-        let details = crate::inspector::describe(app);
-        (details.lines, details.route_rows)
-    };
     let mut route_bounds = Vec::new();
     if !route_rows.is_empty() && viewport.width > 0 {
         let mut row = 0;
@@ -852,6 +899,20 @@ fn draw_inspector(f: &mut ratatui::Frame, app: &mut App, viewport: Rect) {
         }
     }
     f.render_widget(body.scroll((app.scroll, 0)), viewport);
+}
+
+fn draw_output(f: &mut ratatui::Frame, app: &mut App, body: Rect) {
+    let content = if app.output.is_empty() {
+        Paragraph::new(Line::styled("No command output yet", theme::MUTED))
+    } else {
+        Paragraph::new(app.output.as_str())
+    }
+    .wrap(Wrap { trim: false });
+    let limit = content
+        .line_count(body.width)
+        .saturating_sub(usize::from(body.height));
+    app.output_scroll = app.output_scroll.min(limit.min(u16::MAX as usize) as u16);
+    f.render_widget(content.scroll((app.output_scroll, 0)), body);
 }
 
 fn operation_slots(area: Rect) -> [Rect; Verb::ALL.len()] {
@@ -946,8 +1007,8 @@ fn native_command(
     area: Rect,
     scope: &crate::model::Scope,
     text: &str,
-    suggestions: Option<String>,
-) -> (Rect, Rect) {
+    suggestions: (&[crate::completion::Candidate], usize),
+) -> (Rect, Rect, Vec<(Rect, String)>) {
     let resolved = crate::system::command(scope, text);
     let argv = resolved.as_ref().map(shell_words::join);
     let width = area.width.saturating_sub(2).min(90);
@@ -957,8 +1018,13 @@ fn native_command(
     let available = area.height.saturating_sub(2);
     let content_width = width.saturating_sub(2 + 2 * pad);
     let height = action_ui::preview_height(&line, content_width, available);
-    let hint = match (&argv, suggestions) {
-        (_, Some(hint)) => Span::styled(hint, theme::MUTED),
+    let (choices, selected) = suggestions;
+    let entries = choices.len().min(5) as u16;
+    let hint = match (&argv, entries) {
+        (_, 1..) => Span::styled(
+            "↑ / ↓ select · Tab completes · Enter runs the command",
+            theme::MUTED,
+        ),
         (Err(error), _) if !text.trim().is_empty() => {
             Span::styled(*error, Style::default().fg(theme::ERROR))
         }
@@ -966,7 +1032,7 @@ fn native_command(
     };
     let hint = Paragraph::new(Line::from(hint)).wrap(Wrap { trim: true });
     let hint_rows = hint.line_count(content_width).clamp(1, 2) as u16;
-    let bare_height = 5 + hint_rows + height;
+    let bare_height = 5 + hint_rows + height + entries;
     let gap = u16::from(available > bare_height);
     let block = center(area, width, bare_height + gap);
     let [modal, strip] =
@@ -978,7 +1044,7 @@ fn native_command(
     let body = border.inner(modal);
     frame.render_widget(border, modal);
     if body.height < 3 {
-        return (Rect::default(), Rect::default());
+        return (Rect::default(), Rect::default(), Vec::new());
     }
     let [scope_row, input, help, _, controls] = Layout::vertical([
         Constraint::Length(1),
@@ -1002,7 +1068,11 @@ fn native_command(
         .saturating_sub(usize::from(input.width))
         .min(u16::MAX as usize) as u16;
     frame.render_widget(Paragraph::new(input_line).scroll((0, scroll)), input);
-    frame.render_widget(hint, help);
+    let info_rows = hint_rows.min(help.height);
+    let [entries, info] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(info_rows)]).areas(help);
+    let choices = crate::completion::menu(frame, entries, choices, selected);
+    frame.render_widget(hint, info);
     let run = if argv.is_ok() {
         action_ui::button(frame, controls, 0, "[ Run · Enter ]")
     } else {
@@ -1010,7 +1080,7 @@ fn native_command(
     };
     let cancel_x = if run.is_empty() { 0 } else { run.width + 2 };
     let cancel = action_ui::button(frame, controls, cancel_x, "[ Cancel · Esc ]");
-    (run, cancel)
+    (run, cancel, choices)
 }
 
 pub(super) fn panel<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
@@ -1061,8 +1131,6 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         if short { " : Cmd " } else { " Command " },
         Style::default(),
     );
-    app.hit.export = toolbar_item(f, area, &mut x, " Export ", Style::default());
-    app.hit.output = toolbar_item(f, area, &mut x, " Output ", Style::default());
     app.hit.layout = toolbar_item(f, area, &mut x, " Layout ▾ ", theme::HEADING);
     if area.height > 1 {
         f.render_widget(
@@ -1151,11 +1219,8 @@ fn pane_picker(
     }
 }
 
-fn namespace_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, topology: bool) {
-    let mut entries = Vec::new();
-    if topology {
-        entries.push((None, "All namespaces".to_string(), 0, false));
-    }
+fn namespace_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    let mut entries = vec![(None, "All namespaces".to_string(), 0, false)];
     for group in crate::namespaces::hierarchy(&app.snapshot.scopes, &app.folders.names) {
         group.visit(0, &mut |entry, depth| {
             entries.push((
@@ -1167,20 +1232,9 @@ fn namespace_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, topology:
         });
     }
     let height = (entries.len() + 2).min(24) as u16;
-    let rect = if topology {
-        scope_dropdown(area, app.hit.topology_scope, 46, height)
-    } else {
-        dropdown(area, app.hit.namespace, 46, height)
-    };
-    let border = panel(
-        if topology {
-            " Topology scope "
-        } else {
-            " Network namespaces "
-        },
-        true,
-    )
-    .padding(Padding::horizontal(u16::from(rect.width >= 14)));
+    let rect = dropdown(area, app.hit.namespace, 46, height);
+    let border = panel(" Network namespaces ", true)
+        .padding(Padding::horizontal(u16::from(rect.width >= 14)));
     let rows = border.inner(rect);
     let choice = app.picker_choice();
     let selected = entries
@@ -1272,7 +1326,9 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             ("j, r", "Toggle JSON or refresh now"),
             ("e", "Export JSON"),
             ("F6, F7", "Traffic pane: capture or journal"),
-            ("g", "Choose scope in Traffic"),
+            ("g", "Pick scope for the focused pane"),
+            ("v", "Traffic: follow selection or show entire scope"),
+            ("/, F5", "Traffic: guided and advanced filters"),
             ("C", "Config / Theme"),
             ("Esc, q, Ctrl-C", "Close menu or exit"),
         ],

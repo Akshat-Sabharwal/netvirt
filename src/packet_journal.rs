@@ -46,7 +46,9 @@ impl Component {
         match self {
             Self::Namespace { name, process } => {
                 *process == packet.observed_process_namespace
-                    && (*process || *name == packet.observed.namespace)
+                    && (*process
+                        || *name == packet.observed.namespace
+                        || namespaces::is_child(&packet.observed.namespace, name))
             }
             Self::Group(root) => {
                 !packet.observed_process_namespace
@@ -60,16 +62,25 @@ impl Component {
 struct JournalView {
     scope: CanvasFocus,
     component: Option<Component>,
+    interface_indexes: Vec<(Namespace, i64)>,
     filter: Filter,
 }
 
 impl JournalView {
     fn includes(&self, packet: &Packet) -> bool {
         matches_scope(&self.scope, packet)
-            && self
-                .component
-                .as_ref()
-                .is_none_or(|item| item.matches(packet))
+            && self.component.as_ref().is_none_or(|item| {
+                item.matches(packet)
+                    || (packet.observed.interface.starts_with("if#")
+                        && self
+                            .interface_indexes
+                            .iter()
+                            .any(|((name, process), index)| {
+                                *name == packet.observed.namespace
+                                    && *process == packet.observed_process_namespace
+                                    && *index == packet.observed_ifindex
+                            }))
+            })
     }
 }
 
@@ -201,6 +212,8 @@ impl Journal {
         self.drain(snapshot);
         if let Some(file) = &self.file {
             let _ = file.sync_data();
+            // Release the lock even if a just-forked child still holds a descriptor.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
         }
         self.file = None;
     }
@@ -211,7 +224,12 @@ impl Journal {
         }
     }
 
-    pub fn poll(&mut self, snapshot: &Snapshot, focus: &CanvasFocus) {
+    pub fn poll(
+        &mut self,
+        snapshot: &Snapshot,
+        focus: &CanvasFocus,
+        traffic: Option<&CanvasFocus>,
+    ) {
         if !self.enabled {
             return;
         }
@@ -219,10 +237,14 @@ impl Journal {
         if !self.enabled {
             return;
         }
+        let captures = |scope: &Scope| {
+            focus.contains(scope)
+                || traffic.is_some_and(|scope_filter| scope_filter.contains(scope))
+        };
         let targets: HashSet<_> = snapshot
             .scopes
             .iter()
-            .filter(|scope| focus.contains(scope))
+            .filter(|scope| captures(scope))
             .map(|scope| (scope.name.clone(), scope.current))
             .collect();
         self.failed.retain(|key| targets.contains(key));
@@ -259,7 +281,7 @@ impl Journal {
         for scope in snapshot
             .scopes
             .iter()
-            .filter(|scope| scope.available && focus.contains(scope))
+            .filter(|scope| scope.available && captures(scope))
         {
             let key = (scope.name.clone(), scope.current);
             if self.readers.contains_key(&key) || self.failed.contains(&key) {
@@ -325,11 +347,35 @@ impl Journal {
         }
     }
 
-    pub fn open_view(&mut self, scope: CanvasFocus, component: Option<Component>, filter: Filter) {
+    pub fn open_view(
+        &mut self,
+        scope: CanvasFocus,
+        component: Option<Component>,
+        filter: Filter,
+        snapshot: &Snapshot,
+    ) {
         self.recent = History::default();
+        let interface_indexes = match &component {
+            Some(Component::Interfaces(ends)) => ends
+                .iter()
+                .filter_map(|end| {
+                    let namespace = snapshot
+                        .scopes
+                        .iter()
+                        .find(|namespace| namespace.name == end.namespace)?;
+                    let interface = namespace
+                        .links
+                        .iter()
+                        .find(|link| link.name == end.interface)?;
+                    Some(((namespace.name.clone(), namespace.current), interface.index))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let view = JournalView {
             scope,
             component,
+            interface_indexes,
             filter,
         };
         if let Err(error) = scan(&self.path, |packet| {
@@ -502,7 +548,7 @@ mod tests {
             assert!(journal.enabled(), "{}", journal.notice);
             journal.tx.send(fixture("lab")).unwrap();
             journal.pause(&empty);
-            journal.open_view(scope.clone(), None, Filter::default());
+            journal.open_view(scope.clone(), None, Filter::default(), &empty);
             assert_eq!(journal.recent.packets.len(), 2);
             let mut labels = Vec::new();
             journal
@@ -516,6 +562,7 @@ mod tests {
                     interface: "if#9".into(),
                 }])),
                 Filter::default(),
+                &empty,
             );
             assert_eq!(journal.recent.packets.len(), 1);
             let mut labels = Vec::new();

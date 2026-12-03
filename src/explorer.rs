@@ -42,6 +42,7 @@ pub fn rows(
     scope: &Scope,
     collapsed: &HashSet<Node>,
     folders: &BTreeSet<String>,
+    focus: &crate::CanvasFocus,
 ) -> Vec<Row> {
     let mut root = Branch::new(
         Node::Namespace,
@@ -85,11 +86,15 @@ pub fn rows(
     let mut other = Branch::section(
         Node::Neighbors,
         "Other namespaces",
-        snapshot.scopes.len().saturating_sub(1),
+        snapshot
+            .scopes
+            .iter()
+            .filter(|other| other.name != scope.name && focus.contains(other))
+            .count(),
     );
     other.children = crate::namespaces::hierarchy(&snapshot.scopes, folders)
         .iter()
-        .filter_map(|group| namespace_branch(group, snapshot, scope))
+        .filter_map(|group| namespace_branch(group, snapshot, scope, focus))
         .collect();
 
     let mut result = Vec::new();
@@ -102,14 +107,21 @@ fn namespace_branch(
     group: &crate::namespaces::Group,
     snapshot: &Snapshot,
     active: &Scope,
+    focus: &crate::CanvasFocus,
 ) -> Option<Branch> {
     let children: Vec<_> = group
         .children
         .iter()
-        .filter_map(|child| namespace_branch(child, snapshot, active))
+        .filter_map(|child| namespace_branch(child, snapshot, active, focus))
         .collect();
-    let candidate = group.scope.map(|index| &snapshot.scopes[index]);
-    if children.is_empty() && candidate.is_some_and(|scope| scope.name == active.name) {
+    let candidate = group
+        .scope
+        .map(|index| &snapshot.scopes[index])
+        .filter(|scope| focus.contains(scope));
+    if children.is_empty()
+        && (candidate.is_some_and(|scope| scope.name == active.name)
+            || candidate.is_none() && !focus.contains_group(&group.name))
+    {
         return None;
     }
     let (node, annotation) = if let Some(candidate) = candidate {
@@ -289,6 +301,7 @@ mod tests {
             &snapshot.scopes[0],
             &HashSet::new(),
             &BTreeSet::new(),
+            &crate::CanvasFocus::Overview,
         );
         for (name, label, state) in [
             ("veth-host", "UP", "UP"),
@@ -318,7 +331,13 @@ mod tests {
     fn interfaces_are_flat_with_inline_peer_and_bridge_relationships() {
         let snapshot = crate::model::demo();
         let scope = &snapshot.scopes[0];
-        let graph = rows(&snapshot, scope, &HashSet::new(), &BTreeSet::new());
+        let graph = rows(
+            &snapshot,
+            scope,
+            &HashSet::new(),
+            &BTreeSet::new(),
+            &crate::CanvasFocus::Overview,
+        );
         let interfaces: Vec<_> = graph
             .iter()
             .filter(|row| matches!(row.node, Node::Link(_)))

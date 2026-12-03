@@ -1,6 +1,8 @@
 use crate::model::Scope;
+use ratatui::{layout::Rect, text::Line, Frame};
 
 /// A completion replaces the current token without changing earlier arguments.
+#[derive(Clone)]
 pub(super) struct Candidate {
     pub value: String,
     pub label: String,
@@ -43,23 +45,42 @@ impl Cycle {
     pub fn reset(&mut self) {
         self.choices.clear();
     }
+
+    pub fn selected(&self, input: &str) -> Option<usize> {
+        self.active(input).map(|_| self.index)
+    }
 }
 
-pub(super) fn hint(choices: &[Candidate]) -> Option<String> {
-    let labels: Vec<_> = choices
+pub(super) fn menu(
+    frame: &mut Frame,
+    area: Rect,
+    choices: &[Candidate],
+    selected: usize,
+) -> Vec<(Rect, String)> {
+    let first = selected.saturating_sub(usize::from(area.height.saturating_sub(1)));
+    choices
         .iter()
-        .take(4)
-        .map(|choice| choice.label.as_str())
-        .collect();
-    if labels.is_empty() {
-        return None;
-    }
-    let extra = if choices.len() > labels.len() {
-        " …"
-    } else {
-        ""
-    };
-    Some(format!("Tab: {}{extra}", labels.join("  ·  ")))
+        .enumerate()
+        .skip(first)
+        .take(usize::from(area.height))
+        .map(|(index, choice)| {
+            let row = Rect::new(area.x, area.y + (index - first) as u16, area.width, 1);
+            let active = index == selected;
+            let style = if active {
+                crate::theme::SELECTED
+            } else {
+                crate::theme::MUTED
+            };
+            frame.render_widget(
+                Line::styled(
+                    format!("{} {}", if active { "▸" } else { " " }, choice.label),
+                    style,
+                ),
+                row,
+            );
+            (row, choice.value.clone())
+        })
+        .collect()
 }
 
 pub(super) fn candidates(
@@ -216,6 +237,7 @@ pub(super) fn native(input: &str, current: &Scope, scopes: &[&Scope]) -> Vec<Can
                     values
                 }
                 (_, Some("table")) => routing_tables(scope.into_iter()),
+                (_, Some("via" | "src")) => addresses(scope.into_iter(), false),
                 (Some(_), _) => list(&["dev", "via", "table", "scope", "metric", "up", "down"]),
             }
         }
@@ -230,6 +252,9 @@ pub(super) fn native(input: &str, current: &Scope, scopes: &[&Scope]) -> Vec<Can
             "ruleset", "table", "tables", "chain", "chains", "rule", "set",
         ]),
         Some("ping" | "ping6") if last == Some("-I") => interfaces(),
+        Some("ping" | "ping6") if prefix.starts_with('-') => {
+            list(&["-4", "-6", "-c", "-I", "-n", "-W"])
+        }
         Some("ping" | "ping6") => addresses(scopes.iter().copied(), false),
         Some("sysctl") => list(&["-w", "net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"]),
         _ => Vec::new(),

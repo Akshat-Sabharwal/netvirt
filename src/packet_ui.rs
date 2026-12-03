@@ -21,8 +21,19 @@ enum Field {
     #[default]
     List,
     Filter,
+    Advanced,
     Path,
 }
+
+const FILTER_FIELDS: [(&str, &str); 7] = [
+    ("type", "Protocol"),
+    ("from", "Sender"),
+    ("to", "Receiver"),
+    ("observed", "Interface"),
+    ("direction", "Direction"),
+    ("after", "From (UTC)"),
+    ("before", "Until (UTC)"),
+];
 
 #[derive(Clone, Copy, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +70,9 @@ impl Sort {
 
 pub(super) struct Browser {
     filter: String,
+    filter_edit: String,
+    filter_values: [String; FILTER_FIELDS.len()],
+    filter_field: usize,
     path: String,
     field: Field,
     sort: Sort,
@@ -74,6 +88,9 @@ impl Default for Browser {
     fn default() -> Self {
         Self {
             filter: String::new(),
+            filter_edit: String::new(),
+            filter_values: Default::default(),
+            filter_field: 0,
             path: "packets.json".into(),
             field: Field::List,
             sort: Sort::Newest,
@@ -93,6 +110,12 @@ pub(super) enum Request {
     Toggle,
     RefreshJournal,
     Saved(String),
+}
+
+#[derive(Default)]
+pub(super) struct HitAreas {
+    fields: Vec<(Rect, usize)>,
+    choices: Vec<(Rect, String)>,
 }
 
 #[derive(Default)]
@@ -288,6 +311,18 @@ struct Document<'a> {
 }
 
 impl Browser {
+    pub fn click(&mut self, point: ratatui::layout::Position, hits: &HitAreas) {
+        if !matches!(self.field, Field::Filter) {
+            return;
+        }
+        if let Some((_, value)) = hits.choices.iter().find(|(area, _)| area.contains(point)) {
+            self.filter_values[self.filter_field].clone_from(value);
+        } else if let Some((_, index)) = hits.fields.iter().find(|(area, _)| area.contains(point)) {
+            self.filter_field = *index;
+        }
+        self.completion.reset();
+        self.message.clear();
+    }
     pub fn editing(&self) -> bool {
         !matches!(self.field, Field::List)
     }
@@ -312,10 +347,68 @@ impl Browser {
 
     pub fn input(&mut self) -> Option<&mut String> {
         match self.field {
-            Field::Filter => Some(&mut self.filter),
+            Field::Filter => Some(&mut self.filter_values[self.filter_field]),
+            Field::Advanced => Some(&mut self.filter_edit),
             Field::Path => Some(&mut self.path),
             Field::List => None,
         }
+    }
+
+    fn begin_filter(&mut self, advanced: bool) {
+        self.field = if advanced {
+            Field::Advanced
+        } else {
+            Field::Filter
+        };
+        self.filter_edit.clone_from(&self.filter);
+        self.filter_values = Default::default();
+        for term in shell_words::split(&self.filter).unwrap_or_default() {
+            if let Some((key, value)) = term.split_once('=') {
+                if let Some(index) = FILTER_FIELDS.iter().position(|(name, _)| *name == key) {
+                    let target = &mut self.filter_values[index];
+                    if !target.is_empty() {
+                        target.push(' ');
+                    }
+                    target.push_str(&shell_words::quote(value));
+                }
+            }
+        }
+        self.filter_field = 0;
+        self.completion.reset();
+        self.page = None;
+        self.message.clear();
+    }
+
+    fn filter_draft(&self) -> Result<String, String> {
+        let mut terms = Vec::new();
+        for ((key, _), values) in FILTER_FIELDS.iter().zip(&self.filter_values) {
+            for value in shell_words::split(values).map_err(|_| "Check filter quoting")? {
+                terms.push(format!("{key}={}", shell_words::quote(&value)));
+            }
+        }
+        Ok(terms.join(" "))
+    }
+
+    fn guided_choices(
+        &self,
+        history: &History,
+        journal: Option<&Journal>,
+        scopes: &[Scope],
+    ) -> Vec<Candidate> {
+        let key = FILTER_FIELDS[self.filter_field].0;
+        let (before, prefix) = completion::token(&self.filter_values[self.filter_field]);
+        filter_candidates(
+            &format!("{key}={}", shell_words::quote(&prefix)),
+            history,
+            journal,
+            scopes,
+        )
+        .into_iter()
+        .map(|choice| Candidate {
+            value: format!("{before}{}", shell_words::quote(&choice.label)),
+            label: choice.label,
+        })
+        .collect()
     }
 
     pub fn key(
@@ -326,8 +419,37 @@ impl Browser {
         scopes: &[Scope],
     ) -> Request {
         match (&self.field, key.code) {
+            (Field::Filter, KeyCode::Char('x'))
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.filter_values = Default::default();
+                self.completion.reset();
+                self.message.clear();
+                return Request::Stay;
+            }
+            (Field::Filter, KeyCode::Up | KeyCode::Down | KeyCode::BackTab) => {
+                let increment = if key.code == KeyCode::Down {
+                    1
+                } else {
+                    FILTER_FIELDS.len() - 1
+                };
+                self.filter_field = (self.filter_field + increment) % FILTER_FIELDS.len();
+                self.completion.reset();
+                self.message.clear();
+                return Request::Stay;
+            }
             (Field::Filter, KeyCode::Tab) => {
-                self.completion.apply(&mut self.filter, |input| {
+                let candidates = self.guided_choices(history, journal, scopes);
+                if !self
+                    .completion
+                    .apply(&mut self.filter_values[self.filter_field], |_| candidates)
+                {
+                    self.filter_field = (self.filter_field + 1) % FILTER_FIELDS.len();
+                }
+                return Request::Stay;
+            }
+            (Field::Advanced, KeyCode::Tab) => {
+                self.completion.apply(&mut self.filter_edit, |input| {
                     filter_candidates(input, history, journal, scopes)
                 });
                 self.message.clear();
@@ -339,20 +461,35 @@ impl Browser {
             }
             _ => self.completion.reset(),
         }
-        let editing_filter = matches!(self.field, Field::Filter);
+        if key.code == KeyCode::Enter && matches!(self.field, Field::Filter | Field::Advanced) {
+            let draft = if matches!(self.field, Field::Filter) {
+                self.filter_draft()
+            } else {
+                Ok(self.filter_edit.clone())
+            };
+            match draft.and_then(|text| Filter::parse(&text).map(|_| text)) {
+                Ok(text) => {
+                    self.filter = text;
+                    self.field = Field::List;
+                    self.row = 0;
+                    self.message.clear();
+                    return if journal.is_some() {
+                        Request::RefreshJournal
+                    } else {
+                        Request::Stay
+                    };
+                }
+                Err(error) => {
+                    self.message = error;
+                    return Request::Stay;
+                }
+            }
+        }
         if let Some(input) = self.input() {
             match key.code {
-                KeyCode::Esc => self.field = Field::List,
-                KeyCode::Enter if editing_filter => {
-                    if let Err(error) = Filter::parse(&self.filter) {
-                        self.message = error;
-                    } else {
-                        self.field = Field::List;
-                        self.row = 0;
-                        if journal.is_some() {
-                            return Request::RefreshJournal;
-                        }
-                    }
+                KeyCode::Esc => {
+                    self.field = Field::List;
+                    self.message.clear();
                 }
                 KeyCode::Enter => {
                     let result = self.save(history, journal);
@@ -396,11 +533,8 @@ impl Browser {
                 self.field = Field::Path;
                 self.message.clear();
             }
-            KeyCode::Char('/') => {
-                self.field = Field::Filter;
-                self.page = None;
-                self.message.clear();
-            }
+            KeyCode::Char('/') => self.begin_filter(false),
+            KeyCode::F(5) => self.begin_filter(true),
             KeyCode::Tab if self.page.is_some() => self.bytes_only = !self.bytes_only,
             KeyCode::Enter => {
                 if self.page.take().is_none() {
@@ -655,10 +789,13 @@ pub(super) fn render(
     history: &History,
     journal: Option<&Journal>,
     scopes: &[Scope],
-) {
+) -> HitAreas {
     let body = area;
-    if body.height < 6 {
-        return;
+    if matches!(browser.field, Field::Filter) {
+        return draw_filter(frame, body, browser, history, journal, scopes);
+    }
+    if body.height < 4 {
+        return HitAreas::default();
     }
     let row = |offset| Rect::new(body.x, body.y + offset, body.width, 1);
     let status = if let Some(journal) = journal {
@@ -677,11 +814,10 @@ pub(super) fn render(
             |source| format!("Capturing {}/{}", source.namespace, source.interface),
         )
     };
+    let records = filtered(history, &browser.filter, browser.sort);
+    let matches = records.as_ref().map_or(0, |items| items.len());
     let count = if journal.is_some() {
-        format!(
-            "{} recent · F4 exports full scope history",
-            history.packets.len()
-        )
+        format!("{matches} packets")
     } else {
         format!(
             "{} retained · {} skipped",
@@ -699,47 +835,38 @@ pub(super) fn render(
     } else {
         "Capture"
     };
-    let compact = body.width < 68 && body.height >= 8;
-    let input_row = 2 + u16::from(compact);
-    let controls = if compact {
-        format!("F2 {toggle}  F3 Sort: {sort}")
-    } else {
-        format!("F2 {toggle}   F3 Sort: {sort}   / Filter   F4 Export   Enter Detail")
-    };
-    frame.render_widget(Line::raw(controls), row(1));
-    if compact {
-        frame.render_widget(Line::raw("/ Filter  F4 Export  Enter Detail"), row(2));
-    }
-    let (field, input, editing) = match browser.field {
-        Field::Path => ("Save", &browser.path, true),
-        Field::Filter => ("Filter", &browser.filter, true),
-        Field::List => ("Filter", &browser.filter, false),
-    };
-    let cursor = if editing { "▏" } else { "" };
     frame.render_widget(
-        Line::raw(format!(
-            "{field}: {}{cursor}",
-            tail(input, body.width.saturating_sub(9))
-        )),
-        row(input_row),
+        Line::styled(
+            format!("/ Filter  ·  F3 {sort}  ·  F2 {toggle}  ·  Enter details"),
+            theme::MUTED,
+        ),
+        row(1),
     );
+    let input = match browser.field {
+        Field::Path => format!(
+            "Save: {}▏",
+            tail(&browser.path, body.width.saturating_sub(7))
+        ),
+        Field::Advanced => format!(
+            "Filter: {}▏",
+            tail(&browser.filter_edit, body.width.saturating_sub(9))
+        ),
+        _ if !browser.filter.is_empty() => {
+            let count = shell_words::split(&browser.filter)
+                .unwrap_or_default()
+                .len();
+            format!(
+                "{count} active {}",
+                if count == 1 { "filter" } else { "filters" }
+            )
+        }
+        _ => String::new(),
+    };
+    let next = 2 + u16::from(!input.is_empty());
+    if !input.is_empty() {
+        frame.render_widget(Line::styled(input, theme::FOCUSED), row(2));
+    }
     let error = !browser.message.is_empty();
-    let suggestions = matches!(browser.field, Field::Filter)
-        .then(|| {
-            browser
-                .completion
-                .active(&browser.filter)
-                .map(completion::hint)
-                .unwrap_or_else(|| {
-                    completion::hint(&filter_candidates(
-                        &browser.filter,
-                        history,
-                        journal,
-                        scopes,
-                    ))
-                })
-        })
-        .flatten();
     let footer = if error {
         browser.message.as_str()
     } else if let Some(journal) = journal.filter(|j| !j.notice.is_empty()) {
@@ -748,10 +875,10 @@ pub(super) fn render(
         &history.notice
     } else if matches!(browser.field, Field::Path) {
         "Enter saves matching records · Tab completes the path · Ctrl-U clears"
-    } else if let Some(hint) = &suggestions {
-        hint
+    } else if matches!(browser.field, Field::Advanced) {
+        "Tab completes · Enter applies · Esc cancels"
     } else {
-        "from=  to=  type=  direction=  observed=  after=  before=  (UTC)"
+        ""
     };
     frame.render_widget(
         Line::styled(
@@ -764,8 +891,27 @@ pub(super) fn render(
         ),
         row(body.height - 1),
     );
-    let start = input_row + 1 + u16::from(body.height >= 12);
-    let results = Rect::new(body.x, body.y + start, body.width, body.height - start - 1);
+    let start = next + u16::from(body.height >= 13);
+    let results = Rect::new(
+        body.x,
+        body.y + start,
+        body.width,
+        body.height
+            .saturating_sub(start + u16::from(!footer.is_empty())),
+    );
+    if matches!(browser.field, Field::Advanced) {
+        let choices = browser
+            .completion
+            .active(&browser.filter_edit)
+            .map(<[_]>::to_vec)
+            .unwrap_or_else(|| filter_candidates(&browser.filter_edit, history, journal, scopes));
+        let selected = browser
+            .completion
+            .selected(&browser.filter_edit)
+            .unwrap_or(0);
+        completion::menu(frame, results, &choices, selected);
+        return HitAreas::default();
+    }
     if let Some(page) = browser.page {
         let mut lines = Vec::new();
         if let Some(packet) = browser.detail(history) {
@@ -828,10 +974,10 @@ pub(super) fn render(
             lines.push(Line::raw("This packet is no longer retained."));
         }
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), results);
-        return;
+        return HitAreas::default();
     }
 
-    match filtered(history, &browser.filter, browser.sort) {
+    match records {
         Ok(records) if records.is_empty() => frame.render_widget(
             Line::raw(if journal.is_some() {
                 "No matching packets in this scope."
@@ -873,11 +1019,135 @@ pub(super) fn render(
         }
         Err(error) => frame.render_widget(Line::raw(error), results),
     }
+    HitAreas::default()
+}
+
+fn draw_filter(
+    frame: &mut Frame,
+    area: Rect,
+    browser: &Browser,
+    history: &History,
+    journal: Option<&Journal>,
+    scopes: &[Scope],
+) -> HitAreas {
+    let mut hits = HitAreas::default();
+    if area.height < 3 {
+        return hits;
+    }
+    let row = |offset| Rect::new(area.x, area.y + offset, area.width, 1);
+    frame.render_widget(Line::styled("Filter packets", theme::HEADING), row(0));
+    let value = &browser.filter_values[browser.filter_field];
+    let options = browser
+        .completion
+        .active(value)
+        .map(<[_]>::to_vec)
+        .unwrap_or_else(|| browser.guided_choices(history, journal, scopes));
+    let suggestion_space = (options.len().min(4) as u16).min((area.height - 3) / 2);
+    let field_space = (area.height - 2 - suggestion_space).min(FILTER_FIELDS.len() as u16);
+    let first = browser
+        .filter_field
+        .saturating_sub(usize::from(field_space - 1));
+    for (offset, (index, (_, label))) in FILTER_FIELDS
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(usize::from(field_space))
+        .enumerate()
+    {
+        let bounds = row(1 + offset as u16);
+        let current = index == browser.filter_field;
+        let value = &browser.filter_values[index];
+        let cue = if matches!(index, 5 | 6) {
+            "YYYY-MM-DD"
+        } else {
+            "Any"
+        };
+        let suffix = if current { "▏" } else { "" };
+        let text = if value.is_empty() && !current {
+            cue
+        } else {
+            value
+        };
+        let line = format!(
+            "{}{label:<12} {}{suffix}",
+            if current { "▸ " } else { "  " },
+            tail(text, area.width.saturating_sub(16))
+        );
+        frame.render_widget(
+            Line::styled(
+                line,
+                if current {
+                    theme::FOCUSED
+                } else {
+                    theme::MUTED
+                },
+            ),
+            bounds,
+        );
+        hits.fields.push((bounds, index));
+    }
+    let choices = Rect::new(
+        area.x + area.width.min(15),
+        area.y + 1 + field_space,
+        area.width.saturating_sub(15),
+        suggestion_space,
+    );
+    hits.choices = completion::menu(
+        frame,
+        choices,
+        &options,
+        browser.completion.selected(value).unwrap_or(0),
+    );
+    let (note, style) = if !browser.message.is_empty() {
+        (
+            browser.message.as_str(),
+            ratatui::style::Style::default().fg(theme::ERROR),
+        )
+    } else if area.width >= 65 {
+        (
+            "↑↓ field · Tab complete · Ctrl-X clear · Enter apply · Esc cancel",
+            theme::MUTED,
+        )
+    } else {
+        ("↑↓ field · Tab · Enter · Esc", theme::MUTED)
+    };
+    frame.render_widget(Line::styled(note, style), row(area.height - 1));
+    hits
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guided_filter_applies_completed_values_and_cancel_keeps_previous_filter() {
+        let mut browser = Browser::default();
+        let snapshot = crate::model::demo();
+        let history = History::default();
+        let press = |browser: &mut Browser, key| {
+            browser.key(
+                KeyEvent::new(key, KeyModifiers::NONE),
+                &history,
+                None,
+                &snapshot.scopes,
+            );
+        };
+        press(&mut browser, KeyCode::Char('/'));
+        for ch in ['i', 'c'] {
+            press(&mut browser, KeyCode::Char(ch));
+        }
+        press(&mut browser, KeyCode::Tab);
+        press(&mut browser, KeyCode::Down);
+        for ch in "blue/eth-blue".chars() {
+            press(&mut browser, KeyCode::Char(ch));
+        }
+        press(&mut browser, KeyCode::Enter);
+        assert_eq!(browser.filter, "type=ICMP from=blue/eth-blue");
+        press(&mut browser, KeyCode::Char('/'));
+        browser.input().unwrap().clear();
+        press(&mut browser, KeyCode::Esc);
+        assert_eq!(browser.filter, "type=ICMP from=blue/eth-blue");
+    }
 
     #[test]
     fn completes_filter_keys_values_and_quoted_interfaces() {

@@ -114,17 +114,38 @@ impl Worker {
 
 enum Mode {
     Normal,
-    LayoutPicker { cursor: usize },
-    MovePane { target: usize, dock: Dock },
-    TrafficScope { cursor: usize },
-    Theme { role: usize, channel: usize },
-    PanePicker { pane: usize, item: usize, add: bool },
-    NamespacePicker { topology: bool },
-    Shortcuts { scroll: usize },
+    LayoutPicker {
+        cursor: usize,
+    },
+    MovePane {
+        target: usize,
+        dock: Dock,
+    },
+    PaneScope {
+        view: View,
+        cursor: usize,
+        local: bool,
+    },
+    Theme {
+        role: usize,
+        channel: usize,
+    },
+    PanePicker {
+        pane: usize,
+        item: usize,
+        add: bool,
+    },
+    NamespacePicker,
+    Shortcuts {
+        scroll: usize,
+    },
     Tour(tour::Tour),
     Actions(Wizard),
     Command(String),
-    Export { path: String, choice: u8 },
+    Export {
+        path: String,
+        choice: u8,
+    },
 }
 
 struct PaneDrag {
@@ -133,6 +154,13 @@ struct PaneDrag {
     pointer: Option<(Position, bool)>,
 }
 impl CanvasFocus {
+    fn name(&self) -> &str {
+        match self {
+            Self::Overview => "All",
+            Self::Group(name) | Self::Namespace { name, .. } => name,
+        }
+    }
+
     fn contains(&self, scope: &Scope) -> bool {
         match self {
             Self::Overview => true,
@@ -147,6 +175,16 @@ impl CanvasFocus {
             }
         }
     }
+
+    fn contains_group(&self, group: &str) -> bool {
+        match self {
+            Self::Overview => true,
+            Self::Namespace { process: true, .. } => false,
+            Self::Namespace { name, .. } | Self::Group(name) => {
+                name == group || namespaces::is_child(group, name)
+            }
+        }
+    }
 }
 
 struct App {
@@ -158,7 +196,7 @@ struct App {
     explorer: Vec<Row>,
     explorer_scroll: usize,
     collapsed: HashSet<Node>,
-    show_output: bool,
+    output_scroll: u16,
     picker: usize,
     picker_group: Option<String>,
     picker_all: bool,
@@ -168,6 +206,9 @@ struct App {
     diagram: diagram::Diagram,
     folders: namespaces::Folders,
     canvas_focus: CanvasFocus,
+    topology_override: Option<CanvasFocus>,
+    explorer_override: Option<CanvasFocus>,
+    inspector_override: Option<CanvasFocus>,
     traffic: traffic::Traffic,
     packets: packet::History,
     packet_browser: packet_ui::Browser,
@@ -175,9 +216,11 @@ struct App {
     journal_browser: packet_ui::Browser,
     traffic_manual: bool,
     traffic_scope: Option<CanvasFocus>,
+    traffic_follow_selection: bool,
     pane_move: Option<PaneDrag>,
     resize_origin: Option<Workspace>,
     completion: completion::Cycle,
+    command_choice: Option<usize>,
     camera: Option<diagram::Camera>,
     canvas_drag: Option<CanvasDrag>,
     reveal_diagram: bool,
@@ -235,7 +278,7 @@ impl App {
             explorer: Vec::new(),
             explorer_scroll: 0,
             collapsed: default_collapsed(),
-            show_output: false,
+            output_scroll: 0,
             picker: 0,
             picker_group: None,
             picker_all: false,
@@ -245,6 +288,9 @@ impl App {
             diagram,
             folders,
             canvas_focus: CanvasFocus::default(),
+            topology_override: None,
+            explorer_override: None,
+            inspector_override: None,
             traffic: traffic::Traffic::default(),
             packets: packet::History::default(),
             packet_browser: packet_ui::Browser::default(),
@@ -252,9 +298,11 @@ impl App {
             journal_browser: packet_ui::Browser::journal(),
             traffic_manual: false,
             traffic_scope: None,
+            traffic_follow_selection: true,
             pane_move: None,
             resize_origin: None,
             completion: completion::Cycle::default(),
+            command_choice: None,
             camera: None,
             canvas_drag: None,
             reveal_diagram: true,
@@ -390,6 +438,7 @@ impl App {
                 }
                 Done::Output(output, success, change) => {
                     self.output = output;
+                    self.output_scroll = 0;
                     self.pending_command_status = Some(if success {
                         "Command finished"
                     } else {
@@ -416,8 +465,11 @@ impl App {
             self.refresh_journal_view(false);
         }
         if self.packet_journal.enabled() {
-            self.packet_journal
-                .poll(&self.snapshot, &self.journal_scope());
+            self.packet_journal.poll(
+                &self.snapshot,
+                &self.canvas_focus,
+                self.traffic_scope.as_ref(),
+            );
         }
         if !self.refreshing && (self.network_changed || Instant::now() >= self.refresh_due) {
             self.network_changed = false;
@@ -541,10 +593,18 @@ impl App {
         if self.editing() {
             self.mode = Mode::Normal;
         }
-        if matches!(self.mode, Mode::NamespacePicker { topology: false }) {
+        if matches!(self.mode, Mode::NamespacePicker) {
             self.picker = index;
             self.picker_all = false;
             self.picker_group = None;
+        }
+        if !self.canvas_focus.contains(&self.snapshot.scopes[index]) {
+            let focus = if self.snapshot.scopes[index].current {
+                None
+            } else {
+                Some(self.namespace_focus(index))
+            };
+            self.set_shared_scope(focus);
         }
         self.select_scope(index, None);
     }
@@ -555,6 +615,7 @@ impl App {
             self.scope(),
             &self.collapsed,
             &self.folders.names,
+            self.pane_scope(View::Explorer),
         );
         let present = match &self.selected {
             Node::Connection(edge) => self.snapshot.edges.contains(edge),
@@ -579,7 +640,6 @@ impl App {
         self.canvas_deselected = false;
         self.traffic_selection = true;
         self.selected = node;
-        self.show_output = false;
         self.scroll = 0;
         self.reveal_diagram = true;
         let section = match self.selected {
@@ -607,18 +667,14 @@ impl App {
         self.rebuild_explorer();
     }
 
-    fn open_picker(&mut self, topology: bool) {
-        let current = if topology {
-            self.canvas_choice()
-        } else {
-            match &self.canvas_focus {
-                CanvasFocus::Group(name) => Some(namespaces::Choice::Group(name.clone())),
-                _ => Some(namespaces::Choice::Namespace(self.ns)),
-            }
+    fn open_picker(&mut self) {
+        let current = match &self.canvas_focus {
+            CanvasFocus::Group(name) => Some(namespaces::Choice::Group(name.clone())),
+            _ => Some(namespaces::Choice::Namespace(self.ns)),
         };
         self.picker = self.ns;
         self.set_picker_choice(current);
-        self.mode = Mode::NamespacePicker { topology };
+        self.mode = Mode::NamespacePicker;
     }
 
     fn picker_choice(&self) -> Option<namespaces::Choice> {
@@ -643,11 +699,8 @@ impl App {
         };
     }
 
-    fn step_namespace_picker(&mut self, delta: i32, topology: bool) {
-        let mut order = Vec::new();
-        if topology {
-            order.push(None);
-        }
+    fn step_namespace_picker(&mut self, delta: i32) {
+        let mut order = vec![None];
         for group in namespaces::hierarchy(&self.snapshot.scopes, &self.folders.names) {
             group.visit(0, &mut |entry, _| order.push(Some(entry.choice())));
         }
@@ -669,20 +722,12 @@ impl App {
         )
     }
 
-    fn open_namespace_choice(&mut self, choice: Option<namespaces::Choice>, focus: bool) {
-        match choice {
-            Some(namespaces::Choice::Namespace(index)) => {
-                self.select_scope(index, None);
-                if focus {
-                    self.focus_selection();
-                }
-            }
-            Some(namespaces::Choice::Group(name)) => {
-                self.select_node(Node::NamespaceGroup(name));
-                self.focus_selection();
-            }
-            None => self.show_all_namespaces(),
-        }
+    fn open_namespace_choice(&mut self, choice: Option<namespaces::Choice>) {
+        let focus = choice.map(|choice| match choice {
+            namespaces::Choice::Namespace(index) => self.namespace_focus(index),
+            namespaces::Choice::Group(name) => CanvasFocus::Group(name),
+        });
+        self.set_shared_scope(focus);
     }
 
     fn toggle_branch(&mut self) {
@@ -729,9 +774,19 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: i32) {
+        if self.workspace.focused_view() == View::Explorer {
+            let namespace = self.pane_namespace(View::Explorer);
+            if namespace != self.ns {
+                self.select_scope(namespace, None);
+            }
+        }
         match self.workspace.focused_view() {
             View::Inspector => {
                 self.scroll = (i32::from(self.scroll) + delta).clamp(0, i32::from(u16::MAX)) as u16;
+            }
+            View::Output => {
+                self.output_scroll =
+                    (i32::from(self.output_scroll) + delta).clamp(0, i32::from(u16::MAX)) as u16;
             }
             View::Topology => self.pan_canvas(0, delta),
             View::Explorer if !self.explorer.is_empty() => {
@@ -758,11 +813,11 @@ impl App {
         }
         let node = match &self.selected {
             Node::Routes | Node::Rules | Node::Addresses
-                if !matches!(self.canvas_focus, CanvasFocus::Overview) =>
+                if !matches!(self.topology_focus(), CanvasFocus::Overview) =>
             {
                 self.selected.clone()
             }
-            Node::Rule(_) if !matches!(self.canvas_focus, CanvasFocus::Overview) => Node::Rules,
+            Node::Rule(_) if !matches!(self.topology_focus(), CanvasFocus::Overview) => Node::Rules,
             Node::Rule(_)
             | Node::Routes
             | Node::Rules
@@ -817,7 +872,7 @@ impl App {
     }
 
     fn pinned_namespace(&self) -> Option<usize> {
-        let CanvasFocus::Namespace { name, process } = &self.canvas_focus else {
+        let CanvasFocus::Namespace { name, process } = self.topology_focus() else {
             return None;
         };
         self.snapshot
@@ -827,25 +882,82 @@ impl App {
     }
 
     fn pin_scope(&mut self, index: usize) {
-        let scope = &self.snapshot.scopes[index];
-        self.canvas_focus = CanvasFocus::Namespace {
-            name: scope.name.clone(),
-            process: scope.current,
-        };
+        self.canvas_focus = self.namespace_focus(index);
     }
 
-    fn canvas_choice(&self) -> Option<namespaces::Choice> {
-        match &self.canvas_focus {
-            CanvasFocus::Overview => None,
-            CanvasFocus::Namespace { .. } => {
-                self.pinned_namespace().map(namespaces::Choice::Namespace)
+    fn namespace_focus(&self, index: usize) -> CanvasFocus {
+        let scope = &self.snapshot.scopes[index];
+        CanvasFocus::Namespace {
+            name: scope.name.clone(),
+            process: scope.current,
+        }
+    }
+
+    fn topology_focus(&self) -> &CanvasFocus {
+        self.topology_override
+            .as_ref()
+            .unwrap_or(&self.canvas_focus)
+    }
+
+    fn pane_override(&self, view: View) -> Option<&CanvasFocus> {
+        match view {
+            View::Topology => self.topology_override.as_ref(),
+            View::Traffic => self.traffic_scope.as_ref(),
+            View::Explorer => self.explorer_override.as_ref(),
+            View::Inspector => self.inspector_override.as_ref(),
+            View::Output => None,
+        }
+    }
+
+    fn pane_scope(&self, view: View) -> &CanvasFocus {
+        self.pane_override(view).unwrap_or(&self.canvas_focus)
+    }
+
+    fn pane_namespace(&self, view: View) -> usize {
+        let focus = self.pane_scope(view);
+        if focus.contains(self.scope()) {
+            self.ns
+        } else {
+            self.snapshot
+                .scopes
+                .iter()
+                .position(|scope| focus.contains(scope))
+                .unwrap_or(self.ns)
+        }
+    }
+
+    fn set_shared_scope(&mut self, focus: Option<CanvasFocus>) {
+        self.canvas_focus = focus.unwrap_or_default();
+        let target = match &self.canvas_focus {
+            CanvasFocus::Namespace { name, process } => {
+                self.snapshot.scopes.iter().position(|scope| {
+                    scope.current == *process && (*process || scope.name == *name)
+                })
             }
-            CanvasFocus::Group(name) => Some(namespaces::Choice::Group(name.clone())),
+            CanvasFocus::Group(_) if !self.canvas_focus.contains(self.scope()) => self
+                .snapshot
+                .scopes
+                .iter()
+                .position(|scope| self.canvas_focus.contains(scope)),
+            _ => None,
+        };
+        if let Some(index) = target {
+            self.select_scope(index, None);
+        }
+        self.canvas_deselected = false;
+        self.traffic_selection = false;
+        if let CanvasFocus::Group(name) = &self.canvas_focus {
+            self.select_node(Node::NamespaceGroup(name.clone()));
+            self.traffic_selection = false;
+        }
+        self.reset_canvas();
+        if matches!(self.topology_focus(), CanvasFocus::Overview) {
+            self.reveal_diagram = false;
         }
     }
 
     fn canvas_scope_name(&self) -> Option<&str> {
-        match &self.canvas_focus {
+        match self.topology_focus() {
             CanvasFocus::Namespace { .. } => self
                 .pinned_namespace()
                 .map(|index| self.snapshot.scopes[index].name.as_str()),
@@ -855,7 +967,7 @@ impl App {
     }
 
     fn scope_view(&self) -> diagram::ScopeView<'_> {
-        match &self.canvas_focus {
+        match self.topology_focus() {
             CanvasFocus::Overview => diagram::ScopeView::All,
             CanvasFocus::Namespace { .. } => self
                 .pinned_namespace()
@@ -865,30 +977,39 @@ impl App {
     }
 
     fn rebuild_diagram(&mut self) {
-        match &self.canvas_focus {
-            CanvasFocus::Namespace { name, process } if self.pinned_namespace().is_none() => {
-                self.canvas_focus = if !*process && self.group_exists(name) {
+        let resolve = |scope: &CanvasFocus| match scope {
+            CanvasFocus::Namespace { name, process }
+                if !self.snapshot.scopes.iter().any(|scope| {
+                    scope.current == *process && (*process || scope.name == *name)
+                }) =>
+            {
+                if !*process && self.group_exists(name) {
                     CanvasFocus::Group(name.clone())
                 } else {
                     CanvasFocus::Overview
-                };
-                self.camera = None;
-            }
-            CanvasFocus::Group(name) if !self.group_exists(name) => {
-                if let Some(index) = self
-                    .snapshot
-                    .scopes
-                    .iter()
-                    .position(|scope| !scope.current && scope.name == *name)
-                {
-                    self.pin_scope(index);
-                } else {
-                    self.canvas_focus = CanvasFocus::Overview;
                 }
-                self.camera = None;
             }
-            _ => {}
+            CanvasFocus::Group(name) if !self.group_exists(name) => self
+                .snapshot
+                .scopes
+                .iter()
+                .position(|scope| !scope.current && scope.name == *name)
+                .map_or(CanvasFocus::Overview, |index| self.namespace_focus(index)),
+            _ => scope.clone(),
+        };
+        let shared = resolve(&self.canvas_focus);
+        let topology = self.topology_override.as_ref().map(resolve);
+        let traffic = self.traffic_scope.as_ref().map(resolve);
+        let explorer = self.explorer_override.as_ref().map(resolve);
+        let inspector = self.inspector_override.as_ref().map(resolve);
+        if shared != self.canvas_focus || topology != self.topology_override {
+            self.camera = None;
         }
+        self.canvas_focus = shared;
+        self.topology_override = topology;
+        self.traffic_scope = traffic;
+        self.explorer_override = explorer;
+        self.inspector_override = inspector;
         self.diagram = diagram::Diagram::new(
             &self.snapshot,
             self.diagram.zoom,
@@ -901,11 +1022,12 @@ impl App {
         self.camera = None;
         self.reveal_diagram = true;
         self.rebuild_diagram();
+        self.rebuild_explorer();
     }
 
     fn focus_selection(&mut self) {
-        match self.selected.clone() {
-            Node::NamespaceGroup(name) => self.canvas_focus = CanvasFocus::Group(name),
+        let focus = match self.selected.clone() {
+            Node::NamespaceGroup(name) => CanvasFocus::Group(name),
             Node::OtherNamespace(name) => {
                 if let Some(index) = self
                     .snapshot
@@ -915,15 +1037,20 @@ impl App {
                 {
                     self.select_scope(index, None);
                 }
-                self.pin_scope(self.ns);
+                self.namespace_focus(self.ns)
             }
-            _ => self.pin_scope(self.ns),
+            _ => self.namespace_focus(self.ns),
+        };
+        if self.topology_override.is_some() {
+            self.topology_override = Some(focus);
+        } else {
+            self.canvas_focus = focus;
         }
         self.reset_canvas();
     }
 
     fn toggle_canvas_focus(&mut self) {
-        if matches!(self.canvas_focus, CanvasFocus::Overview) {
+        if matches!(self.topology_focus(), CanvasFocus::Overview) {
             self.focus_selection();
         } else {
             self.show_all_namespaces();
@@ -931,20 +1058,25 @@ impl App {
     }
 
     fn show_all_namespaces(&mut self) {
-        self.canvas_focus = CanvasFocus::Overview;
+        if self.topology_override.is_some() {
+            self.topology_override = Some(CanvasFocus::Overview);
+        } else {
+            self.canvas_focus = CanvasFocus::Overview;
+        }
         self.reset_canvas();
         self.reveal_diagram = false;
     }
 
     fn wizard(&self, verb: Verb) -> Wizard {
-        let group = if let CanvasFocus::Group(name) = &self.canvas_focus {
+        let scope = self.pane_scope(self.workspace.focused_view());
+        let group = if let CanvasFocus::Group(name) = scope {
             Some(name.as_str())
         } else {
             None
         };
-        let outside = !self.canvas_focus.contains(self.scope());
+        let outside = !scope.contains(self.scope());
         Wizard::new(verb).in_group(group).scoped(
-            self.canvas_focus.clone(),
+            scope.clone(),
             self.canvas_deselected || outside || matches!(self.selected, Node::Connection(_)),
         )
     }
@@ -1188,7 +1320,11 @@ impl App {
                     KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
                 );
             if k.code == KeyCode::Char('g') && !browser.editing() {
-                self.open_traffic_scope();
+                self.open_pane_scope(View::Traffic);
+                return false;
+            }
+            if k.code == KeyCode::Char('v') && !browser.editing() && !self.traffic_manual {
+                self.toggle_traffic_selection();
                 return false;
             }
             if browser.editing()
@@ -1196,7 +1332,7 @@ impl App {
                 || (!divider_key
                     && matches!(
                         k.code,
-                        KeyCode::F(2..=4)
+                        KeyCode::F(2..=5)
                             | KeyCode::Char('/')
                             | KeyCode::Enter
                             | KeyCode::Esc
@@ -1213,7 +1349,10 @@ impl App {
             }
         }
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
-        if !matches!(k.code, KeyCode::Tab | KeyCode::Char(' ') | KeyCode::Null) {
+        if !matches!(
+            k.code,
+            KeyCode::Tab | KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') | KeyCode::Null
+        ) {
             self.completion.reset();
         }
         let verb = match k.code {
@@ -1235,7 +1374,10 @@ impl App {
                 KeyCode::F(7) => self.show_traffic(false),
                 KeyCode::Char('q') => return true,
                 KeyCode::Char('r') => self.refresh(true),
-                KeyCode::Char('n') => self.open_picker(false),
+                KeyCode::Char('n') => self.open_picker(),
+                KeyCode::Char('g') if self.workspace.focused_view() != View::Output => {
+                    self.open_pane_scope(self.workspace.focused_view())
+                }
                 KeyCode::Char('p') => self.open_pane_picker(self.workspace.focused),
                 KeyCode::Char('L') => self.mode = Mode::LayoutPicker { cursor: 0 },
                 KeyCode::Char('M') if self.workspace.views.len() > 1 => {
@@ -1263,7 +1405,7 @@ impl App {
                     self.raw = !self.raw;
                     self.scroll = 0;
                 }
-                KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
+                KeyCode::Char(':') => self.open_command(),
                 KeyCode::Char('e') => {
                     self.mode = Mode::Export {
                         path: "network-export.json".into(),
@@ -1312,7 +1454,7 @@ impl App {
                 }
                 KeyCode::Backspace
                     if self.workspace.focused_view() == View::Topology
-                        && !matches!(self.canvas_focus, CanvasFocus::Overview) =>
+                        && !matches!(self.topology_focus(), CanvasFocus::Overview) =>
                 {
                     self.toggle_canvas_focus()
                 }
@@ -1362,7 +1504,14 @@ impl App {
                 {
                     self.focus_selection()
                 }
-                KeyCode::Enter if self.workspace.focused_view() != View::Inspector => self.follow(),
+                KeyCode::Enter
+                    if matches!(
+                        self.workspace.focused_view(),
+                        View::Explorer | View::Topology
+                    ) =>
+                {
+                    self.follow()
+                }
                 _ => {}
             },
             Mode::LayoutPicker { mut cursor } => {
@@ -1380,21 +1529,34 @@ impl App {
                 }
                 self.mode = Mode::LayoutPicker { cursor };
             }
-            Mode::TrafficScope { mut cursor } => {
-                let choices = self.traffic_scopes();
+            Mode::PaneScope {
+                view,
+                mut cursor,
+                mut local,
+            } => {
+                let choices = self.scope_choices();
                 match k.code {
                     KeyCode::Esc => return false,
                     KeyCode::Enter => {
-                        self.select_traffic_scope(cursor);
+                        self.select_pane_scope(
+                            view,
+                            cursor,
+                            local || k.modifiers.contains(KeyModifiers::SHIFT),
+                        );
                         return false;
                     }
+                    KeyCode::Char(' ') => local = !local,
                     KeyCode::Up => cursor = step(cursor, -1, choices.len()),
                     KeyCode::Down => cursor = step(cursor, 1, choices.len()),
                     KeyCode::Home => cursor = 0,
                     KeyCode::End => cursor = choices.len().saturating_sub(1),
                     _ => {}
                 }
-                self.mode = Mode::TrafficScope { cursor };
+                self.mode = Mode::PaneScope {
+                    view,
+                    cursor,
+                    local,
+                };
             }
             Mode::Theme {
                 mut role,
@@ -1524,13 +1686,10 @@ impl App {
                 }
                 self.mode = Mode::PanePicker { pane, item, add };
             }
-            Mode::NamespacePicker { topology } => match k.code {
+            Mode::NamespacePicker => match k.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
-                    self.open_namespace_choice(
-                        self.picker_choice(),
-                        topology || k.modifiers.contains(KeyModifiers::SHIFT),
-                    );
+                    self.open_namespace_choice(self.picker_choice());
                 }
                 _ => {
                     let delta = match k.code {
@@ -1542,8 +1701,8 @@ impl App {
                         KeyCode::End => i32::MAX,
                         _ => 0,
                     };
-                    self.step_namespace_picker(delta, topology);
-                    self.mode = Mode::NamespacePicker { topology };
+                    self.step_namespace_picker(delta);
+                    self.mode = Mode::NamespacePicker;
                 }
             },
             Mode::Shortcuts { scroll } => {
@@ -1600,22 +1759,42 @@ impl App {
             Mode::Command(mut s) => {
                 match k.code {
                     KeyCode::Tab => {
-                        let scoped: Vec<_> = self
-                            .snapshot
-                            .scopes
-                            .iter()
-                            .filter(|scope| self.canvas_focus.contains(scope))
-                            .collect();
-                        self.completion.apply(&mut s, |text| {
-                            completion::native(text, &self.snapshot.scopes[self.ns], &scoped)
-                        });
+                        let choices = self.command_candidates(&s);
+                        if let Some(choice) = self
+                            .command_choice
+                            .take()
+                            .and_then(|index| choices.get(index))
+                        {
+                            s.clone_from(&choice.value);
+                            self.completion.reset();
+                        } else {
+                            self.completion.apply(&mut s, |_| choices);
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        let count = self.command_candidates(&s).len();
+                        if count > 0 {
+                            self.command_choice = Some(self.command_choice.map_or(
+                                if k.code == KeyCode::Up { count - 1 } else { 0 },
+                                |index| {
+                                    step(index, if k.code == KeyCode::Up { -1 } else { 1 }, count)
+                                },
+                            ));
+                        }
                     }
                     KeyCode::Esc => return false,
                     KeyCode::Backspace => {
                         s.pop();
+                        self.command_choice = None;
                     }
-                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => s.clear(),
-                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => s.push(c),
+                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        s.clear();
+                        self.command_choice = None;
+                    }
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        s.push(c);
+                        self.command_choice = None;
+                    }
                     KeyCode::Enter if k.kind == KeyEventKind::Press => {
                         self.run_native(s);
                         return false;
@@ -1636,9 +1815,7 @@ impl App {
     }
 
     fn open_output(&mut self) {
-        self.show_output = true;
-        self.workspace.focused = self.workspace.show_inspector();
-        self.scroll = 0;
+        self.workspace.focused = self.workspace.show_output();
     }
 
     fn advance_wizard(&mut self, wizard: Wizard, next: Next) {
@@ -1687,7 +1864,7 @@ impl App {
     }
 
     fn run_native(&mut self, text: String) {
-        match system::command(self.scope(), &text) {
+        match system::command(self.command_scope(), &text) {
             Ok(args) => {
                 if self.execute(args) {
                     return;
@@ -1698,11 +1875,34 @@ impl App {
         self.mode = Mode::Command(text);
     }
 
+    fn open_command(&mut self) {
+        self.command_choice = None;
+        self.completion.reset();
+        self.mode = Mode::Command(String::new());
+    }
+
+    fn command_candidates(&self, text: &str) -> Vec<completion::Candidate> {
+        self.completion
+            .active(text)
+            .map(<[_]>::to_vec)
+            .unwrap_or_else(|| {
+                let focus = self.pane_scope(self.workspace.focused_view());
+                let scoped: Vec<_> = self
+                    .snapshot
+                    .scopes
+                    .iter()
+                    .filter(|scope| focus.contains(scope))
+                    .collect();
+                completion::native(text, self.command_scope(), &scoped)
+            })
+    }
+
+    fn command_scope(&self) -> &Scope {
+        &self.snapshot.scopes[self.pane_namespace(self.workspace.focused_view())]
+    }
+
     fn journal_scope(&self) -> CanvasFocus {
-        self.traffic_scope
-            .as_ref()
-            .unwrap_or(&self.canvas_focus)
-            .clone()
+        self.pane_scope(View::Traffic).clone()
     }
 
     fn refresh_journal_view(&mut self, force: bool) {
@@ -1710,15 +1910,23 @@ impl App {
         let component = self.traffic_component();
         if !self.demo && (force || !self.packet_journal.view_matches(&scope, component.as_ref())) {
             let filter = self.journal_browser.journal_filter();
-            self.packet_journal.open_view(scope, component, filter);
+            self.packet_journal
+                .open_view(scope, component, filter, &self.snapshot);
         }
     }
 
     fn traffic_component(&self) -> Option<packet_journal::Component> {
         use packet_journal::Component;
-        if self.canvas_deselected || !self.traffic_selection {
+        if self.canvas_deselected || !self.traffic_selection || !self.traffic_follow_selection {
             return None;
         }
+        let scope_filter = self.pane_scope(View::Traffic);
+        let contains = |name: &str| {
+            self.snapshot
+                .scopes
+                .iter()
+                .any(|scope| scope.name == name && scope_filter.contains(scope))
+        };
         let endpoint = |namespace: &str, interface: &str| packet::Endpoint {
             namespace: namespace.into(),
             interface: interface.into(),
@@ -1728,15 +1936,26 @@ impl App {
             process: scope.current,
         };
         match &self.selected {
-            Node::Link(name) => Some(Component::Interfaces(vec![endpoint(
-                &self.scope().name,
-                name,
-            )])),
-            Node::Connection(edge) => Some(Component::Interfaces(vec![
-                endpoint(&edge.a_scope, &edge.a),
-                endpoint(&edge.b_scope, &edge.b),
-            ])),
-            Node::Route(index) => {
+            Node::Link(name) if scope_filter.contains(self.scope()) => {
+                let mut ends = vec![endpoint(&self.scope().name, name)];
+                for edge in &self.snapshot.edges {
+                    if matches!(edge.kind.as_str(), "bridge" | "master")
+                        && edge.b_scope == self.scope().name
+                        && edge.b == *name
+                        && contains(&edge.a_scope)
+                    {
+                        ends.push(endpoint(&edge.a_scope, &edge.a));
+                    }
+                }
+                Some(Component::Interfaces(ends))
+            }
+            Node::Connection(edge) if contains(&edge.a_scope) || contains(&edge.b_scope) => {
+                Some(Component::Interfaces(vec![
+                    endpoint(&edge.a_scope, &edge.a),
+                    endpoint(&edge.b_scope, &edge.b),
+                ]))
+            }
+            Node::Route(index) if scope_filter.contains(self.scope()) => {
                 let ends: Vec<_> = self
                     .scope()
                     .routes
@@ -1747,14 +1966,22 @@ impl App {
                     .collect();
                 (!ends.is_empty()).then_some(Component::Interfaces(ends))
             }
-            Node::Namespace => Some(namespace(self.scope())),
+            Node::Namespace if scope_filter.contains(self.scope()) => Some(namespace(self.scope())),
             Node::OtherNamespace(name) => self
                 .snapshot
                 .scopes
                 .iter()
-                .find(|scope| scope.name == *name)
+                .find(|scope| scope.name == *name && scope_filter.contains(scope))
                 .map(namespace),
-            Node::NamespaceGroup(name) => Some(Component::Group(name.clone())),
+            Node::NamespaceGroup(name)
+                if self.snapshot.scopes.iter().any(|scope| {
+                    scope_filter.contains(scope)
+                        && !scope.current
+                        && namespaces::is_child(&scope.name, name)
+                }) =>
+            {
+                Some(Component::Group(name.clone()))
+            }
             _ => None,
         }
     }
@@ -1801,9 +2028,9 @@ impl App {
         }
     }
 
-    fn traffic_scopes(&self) -> Vec<(Option<CanvasFocus>, String)> {
+    fn scope_choices(&self) -> Vec<(Option<CanvasFocus>, String)> {
         let mut choices = vec![
-            (None, "Follow topology".into()),
+            (None, "Follow shared scope".into()),
             (Some(CanvasFocus::Overview), "All namespaces".into()),
         ];
         for group in namespaces::hierarchy(&self.snapshot.scopes, &self.folders.names) {
@@ -1819,7 +2046,16 @@ impl App {
                 };
                 choices.push((
                     Some(scope),
-                    format!("{}{}", "  ".repeat(depth), entry.label),
+                    format!(
+                        "{}{}{}",
+                        "  ".repeat(depth),
+                        if entry.children.is_empty() {
+                            ""
+                        } else {
+                            "▾ "
+                        },
+                        entry.label
+                    ),
                 ));
             });
         }
@@ -1837,14 +2073,25 @@ impl App {
         }
     }
 
-    fn open_traffic_scope(&mut self) {
-        self.focus_traffic();
+    fn toggle_traffic_selection(&mut self) {
+        self.traffic_follow_selection = !self.traffic_follow_selection;
+        self.refresh_journal_view(false);
+    }
+
+    fn open_pane_scope(&mut self, view: View) {
+        if let Some(pane) = self.workspace.views.iter().position(|pane| *pane == view) {
+            self.workspace.focused = pane;
+        }
         let cursor = self
-            .traffic_scopes()
+            .scope_choices()
             .iter()
-            .position(|(scope, _)| scope == &self.traffic_scope)
+            .position(|(scope, _)| scope.as_ref() == Some(self.pane_scope(view)))
             .unwrap_or(0);
-        self.mode = Mode::TrafficScope { cursor };
+        self.mode = Mode::PaneScope {
+            view,
+            cursor,
+            local: self.pane_override(view).is_some(),
+        };
     }
 
     fn select_layout_option(&mut self, index: usize) {
@@ -1855,12 +2102,28 @@ impl App {
         }
     }
 
-    fn select_traffic_scope(&mut self, index: usize) {
-        if let Some((scope, _)) = self.traffic_scopes().into_iter().nth(index) {
-            self.traffic_scope = scope;
-            self.traffic_manual = false;
-            self.refresh_journal_view(true);
+    fn select_pane_scope(&mut self, view: View, index: usize, local: bool) {
+        let Some((focus, _)) = self.scope_choices().into_iter().nth(index) else {
+            return;
+        };
+        let override_scope = match view {
+            View::Topology => &mut self.topology_override,
+            View::Traffic => &mut self.traffic_scope,
+            View::Explorer => &mut self.explorer_override,
+            View::Inspector => &mut self.inspector_override,
+            View::Output => return,
+        };
+        if local || focus.is_none() {
+            *override_scope = focus;
+            self.reset_canvas();
+        } else {
+            *override_scope = None;
+            self.set_shared_scope(focus);
         }
+        if view == View::Traffic {
+            self.traffic_manual = false;
+        }
+        self.refresh_journal_view(false);
     }
 
     fn selected_packet_source(&self) -> Option<packet::Source> {
@@ -2025,30 +2288,18 @@ impl App {
                         channel: 0,
                     };
                 } else if down && self.hit.namespace.contains(point) {
-                    self.open_picker(false);
-                } else if down && self.hit.topology_scope.contains(point) {
-                    if let Some(index) = self
-                        .workspace
-                        .views
-                        .iter()
-                        .position(|view| *view == View::Topology)
-                    {
-                        self.workspace.focused = index;
-                        self.open_picker(true);
-                    }
+                    self.open_picker();
+                } else if let Some(view) = View::ALL
+                    .into_iter()
+                    .find(|view| down && self.hit.pane_scopes[*view as usize].contains(point))
+                {
+                    self.open_pane_scope(view);
                 } else if down && self.hit.shortcuts.contains(point) {
                     self.mode = Mode::Shortcuts { scroll: 0 };
                 } else if down && self.hit.tour_button.contains(point) {
                     self.mode = Mode::Tour(tour::Tour::default());
                 } else if down && self.hit.command.contains(point) {
-                    self.mode = Mode::Command(String::new());
-                } else if down && self.hit.export.contains(point) {
-                    self.mode = Mode::Export {
-                        path: "network-export.json".into(),
-                        choice: 0,
-                    };
-                } else if down && self.hit.output.contains(point) {
-                    self.open_output();
+                    self.open_command();
                 } else if let Some(pane) = self
                     .hit
                     .pane_close
@@ -2063,13 +2314,17 @@ impl App {
                     .position(|bounds| down && bounds.contains(point))
                 {
                     self.open_add_pane(pane);
-                } else if down && self.hit.traffic_scope.contains(point) {
-                    self.open_traffic_scope();
                 } else if down && self.hit.traffic_source.contains(point) {
                     self.show_traffic(!self.traffic_manual);
+                } else if down && self.hit.traffic_filter.contains(point) {
+                    self.focus_traffic();
+                    self.traffic_key(event::KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
                 } else if down && self.hit.traffic_export.contains(point) {
                     self.focus_traffic();
                     self.traffic_key(event::KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+                } else if down && self.hit.traffic_selection.contains(point) {
+                    self.focus_traffic();
+                    self.toggle_traffic_selection();
                 } else if let Some(divider) = self
                     .hit
                     .dividers
@@ -2119,14 +2374,31 @@ impl App {
                     self.mode = Mode::MovePane { target, dock };
                 }
             }
-            Mode::TrafficScope { cursor } => {
+            Mode::PaneScope {
+                view,
+                cursor,
+                mut local,
+            } => {
+                if down && self.hit.scope_mode.contains(point) {
+                    local = !local;
+                    self.mode = Mode::PaneScope {
+                        view,
+                        cursor,
+                        local,
+                    };
+                    return;
+                }
                 if down && self.hit.popup_rows.contains(point) {
-                    self.select_traffic_scope(
+                    self.select_pane_scope(
+                        view,
                         self.hit.traffic_first + usize::from(point.y - self.hit.popup_rows.y),
+                        local || m.modifiers.contains(KeyModifiers::SHIFT),
                     );
                 } else if !down {
-                    self.mode = Mode::TrafficScope {
-                        cursor: step(cursor, wheel, self.traffic_scopes().len()),
+                    self.mode = Mode::PaneScope {
+                        view,
+                        local,
+                        cursor: step(cursor, wheel, self.scope_choices().len()),
                     };
                 }
             }
@@ -2183,20 +2455,17 @@ impl App {
                     };
                 }
             }
-            Mode::NamespacePicker { topology } => {
+            Mode::NamespacePicker => {
                 if down && self.hit.popup_rows.contains(point) {
                     let row = usize::from(m.row - self.hit.popup_rows.y);
                     if let Some(choice) = self.hit.namespace_choices.get(row).cloned() {
-                        self.open_namespace_choice(
-                            choice,
-                            topology || m.modifiers.contains(KeyModifiers::SHIFT),
-                        );
+                        self.open_namespace_choice(choice);
                     } else {
-                        self.mode = Mode::NamespacePicker { topology };
+                        self.mode = Mode::NamespacePicker;
                     }
                 } else if !down {
-                    self.step_namespace_picker(wheel, topology);
-                    self.mode = Mode::NamespacePicker { topology };
+                    self.step_namespace_picker(wheel);
+                    self.mode = Mode::NamespacePicker;
                 }
             }
             Mode::Shortcuts { scroll } => {
@@ -2230,6 +2499,15 @@ impl App {
             Mode::Command(text) => {
                 if down && self.hit.command_run.contains(point) {
                     self.run_native(text);
+                } else if let Some((_, value)) = self
+                    .hit
+                    .command_choices
+                    .iter()
+                    .find(|(row, _)| down && row.contains(point))
+                {
+                    self.mode = Mode::Command(value.clone());
+                    self.command_choice = None;
+                    self.completion.reset();
                 } else if !down || !self.hit.command_cancel.contains(point) {
                     self.mode = Mode::Command(text);
                 }
@@ -2335,8 +2613,12 @@ impl App {
                     self.pan_canvas(dx, dy);
                 }
             }
-            View::Explorer if down => {
+            View::Explorer if down && self.hit.explorer.contains(point) => {
                 let index = self.explorer_scroll + usize::from(point.y - self.hit.explorer.y);
+                let namespace = self.pane_namespace(View::Explorer);
+                if namespace != self.ns {
+                    self.select_scope(namespace, None);
+                }
                 if let Some(row) = self.explorer.get(index) {
                     let toggle =
                         row.toggle_column == Some(usize::from(point.x - self.hit.explorer.x));
@@ -2355,7 +2637,14 @@ impl App {
                 }
             }
             View::Traffic => {
-                if wheel != 0 {
+                if down {
+                    let browser = if self.traffic_manual {
+                        &mut self.packet_browser
+                    } else {
+                        &mut self.journal_browser
+                    };
+                    browser.click(point, &self.hit.packets);
+                } else if wheel != 0 {
                     let code = if wheel < 0 {
                         KeyCode::Up
                     } else {
@@ -2371,7 +2660,12 @@ impl App {
                     .iter()
                     .find(|(bounds, _)| bounds.contains(point))
                 {
-                    self.select_node(Node::Route(*index));
+                    let index = *index;
+                    let namespace = self.pane_namespace(View::Inspector);
+                    if namespace != self.ns {
+                        self.select_scope(namespace, None);
+                    }
+                    self.select_node(Node::Route(index));
                 }
             }
             _ => self.move_selection(wheel),

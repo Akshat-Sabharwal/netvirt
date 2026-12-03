@@ -15,9 +15,12 @@ pub(super) struct Description {
 }
 
 pub(super) fn describe(app: &App) -> Description {
+    describe_in(app, app.scope(), &app.selected)
+}
+
+pub(super) fn describe_in(app: &App, scope: &Scope, selected: &Node) -> Description {
     let mut route_rows = Vec::new();
-    let scope = app.scope();
-    let lines = match &app.selected {
+    let lines = match selected {
         Node::Namespace => namespace_details(scope, app),
         Node::OtherNamespace(name) => app
             .snapshot
@@ -122,7 +125,12 @@ pub(super) fn describe(app: &App) -> Description {
                 app.snapshot
                     .scopes
                     .iter()
-                    .filter(|other| other.name != scope.name)
+                    .filter(|other| {
+                        other.name != scope.name
+                            && app
+                                .pane_scope(crate::workspace::View::Inspector)
+                                .contains(other)
+                    })
                     .map(|other| {
                         property(
                             &other.name,
