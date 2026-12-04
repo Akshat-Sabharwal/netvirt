@@ -207,20 +207,18 @@ impl Wizard {
             let explicit = key.code == KeyCode::Null
                 || (key.code == KeyCode::Char(' ')
                     && key.modifiers.contains(KeyModifiers::CONTROL));
-            if explicit
-                || key.code == KeyCode::Tab
-                    && form.fields.get(form.field).is_some_and(|field| {
-                        field.input.is_text() && !form.values[form.field].is_empty()
-                    })
-            {
+            if explicit || key.code == KeyCode::Tab {
                 let suggestions = form_suggestions(form, scope, scopes, explicit);
-                let exact = form
-                    .choices_in(scope, scopes)
-                    .iter()
-                    .any(|(value, _)| value == &form.values[form.field]);
                 if let Some(value) = form.values.get_mut(form.field) {
-                    if (explicit || !exact && !suggestions.is_empty())
-                        && self.completion.apply(value, |_| suggestions)
+                    let exact = suggestions
+                        .iter()
+                        .position(|candidate| candidate.value == *value);
+                    let next = exact.map_or(0, |index| index + 1);
+                    if (explicit
+                        || self.completion.active(value).is_some()
+                        || suggestions.len() > 1
+                        || exact.is_none())
+                        && self.completion.apply_at(value, next, |_| suggestions)
                     {
                         return Next::Stay;
                     }
@@ -609,18 +607,16 @@ pub(super) fn render(
             }),
         _ => (Vec::new(), 0),
     };
-    let hint = if let Some((_, Some(error), _)) = &preview {
-        Some(Line::styled(error, Style::default().fg(theme::ERROR)))
-    } else if matches!(&wizard.stage, Stage::Options(form) if form.fields.len() > 1 || !form.choices_in(scope, scopes).is_empty())
-    {
+    let hint = if matches!(wizard.stage, Stage::Options(_)) {
         Some(Line::styled(
-            "↑ / ↓ fields · Tab completes text · Ctrl-Space or click chooses a value",
+            "Tab cycles suggestions · ↑ / ↓ changes field",
             theme::MUTED,
         ))
     } else {
         None
     };
-    let controls_height = 1 + u16::from(hint.is_some());
+    let error = preview.as_ref().and_then(|(_, error, _)| error.as_deref());
+    let controls_height = 1 + u16::from(hint.is_some()) + u16::from(error.is_some());
     let (body_height, body_gaps) = match &wizard.stage {
         Stage::Resources(verb) => {
             let tiles: Vec<_> = resources(*verb).into_iter().map(Resource::tile).collect();
@@ -755,6 +751,12 @@ pub(super) fn render(
     }
     if let Some(hint) = hint.filter(|_| footer.height > 1) {
         frame.render_widget(hint, Rect::new(footer.x, footer.y + 1, footer.width, 1));
+    }
+    if let Some(error) = error.filter(|_| footer.height > 2) {
+        frame.render_widget(
+            Line::styled(error, Style::default().fg(theme::ERROR)),
+            Rect::new(footer.x, footer.y + 2, footer.width, 1),
+        );
     }
     hits
 }

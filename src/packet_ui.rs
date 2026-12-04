@@ -3,18 +3,22 @@ use crate::{
     export,
     model::Scope,
     packet::{Direction, Endpoint, History, Packet},
-    packet_journal::Journal,
+    recording::{RecordedPackets, Recording},
     theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     text::Line,
     widgets::{Paragraph, Wrap},
     Frame,
 };
 use serde::Serialize;
-use std::{ffi::CString, path::Path};
+use std::{
+    ffi::CString,
+    io::{self, Write},
+    path::Path,
+};
 
 #[derive(Default)]
 enum Field {
@@ -22,7 +26,6 @@ enum Field {
     List,
     Filter,
     Advanced,
-    Path,
 }
 
 const FILTER_FIELDS: [(&str, &str); 7] = [
@@ -73,7 +76,6 @@ pub(super) struct Browser {
     filter_edit: String,
     filter_values: [String; FILTER_FIELDS.len()],
     filter_field: usize,
-    path: String,
     field: Field,
     sort: Sort,
     row: usize,
@@ -91,7 +93,6 @@ impl Default for Browser {
             filter_edit: String::new(),
             filter_values: Default::default(),
             filter_field: 0,
-            path: "packets.json".into(),
             field: Field::List,
             sort: Sort::Newest,
             row: 0,
@@ -108,17 +109,22 @@ pub(super) enum Request {
     Stay,
     Close,
     Toggle,
-    RefreshJournal,
-    Saved(String),
+    RefreshRecording,
 }
 
 #[derive(Default)]
 pub(super) struct HitAreas {
     fields: Vec<(Rect, usize)>,
     choices: Vec<(Rect, String)>,
+    pub detail_rows: usize,
+    detail_max_scroll: usize,
+    summary_tab: Rect,
+    pub page_bytes: usize,
+    bytes_tab: Rect,
+    packets: Vec<(Rect, usize, u64)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Filter {
     from: Vec<String>,
     to: Vec<String>,
@@ -295,23 +301,38 @@ fn sort_records(records: &mut [&Packet], sort: Sort) {
 }
 
 #[derive(Serialize)]
-struct Document<'a> {
+struct Document {
     format_version: u8,
     source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    scope: Option<&'a str>,
+    scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selection: Option<String>,
-    filter: &'a str,
+    filter: String,
     sort: Sort,
     evicted: u64,
     queue_dropped: u64,
     kernel_dropped_reported: u64,
-    packets: Vec<&'a Packet>,
 }
 
 impl Browser {
     pub fn click(&mut self, point: ratatui::layout::Position, hits: &HitAreas) {
+        if self.page.is_some() {
+            if (!self.bytes_only && hits.bytes_tab.contains(point))
+                || (self.bytes_only && hits.summary_tab.contains(point))
+            {
+                self.toggle_detail();
+            }
+            return;
+        }
+        if let Some((_, row, id)) = hits
+            .packets
+            .iter()
+            .find(|(area, _, _)| area.contains(point))
+        {
+            self.open_detail(*row, *id);
+            return;
+        }
         if !matches!(self.field, Field::Filter) {
             return;
         }
@@ -331,14 +352,7 @@ impl Browser {
         self.page.is_some()
     }
 
-    pub fn journal() -> Self {
-        Self {
-            path: "scope-packets.json".into(),
-            ..Self::default()
-        }
-    }
-
-    pub fn journal_filter(&mut self) -> Filter {
+    pub fn recording_filter(&mut self) -> Filter {
         self.row = 0;
         self.page = None;
         self.frozen = None;
@@ -349,7 +363,6 @@ impl Browser {
         match self.field {
             Field::Filter => Some(&mut self.filter_values[self.filter_field]),
             Field::Advanced => Some(&mut self.filter_edit),
-            Field::Path => Some(&mut self.path),
             Field::List => None,
         }
     }
@@ -392,7 +405,7 @@ impl Browser {
     fn guided_choices(
         &self,
         history: &History,
-        journal: Option<&Journal>,
+        recording: Option<&Recording>,
         scopes: &[Scope],
     ) -> Vec<Candidate> {
         let key = FILTER_FIELDS[self.filter_field].0;
@@ -400,7 +413,7 @@ impl Browser {
         filter_candidates(
             &format!("{key}={}", shell_words::quote(&prefix)),
             history,
-            journal,
+            recording,
             scopes,
         )
         .into_iter()
@@ -415,8 +428,9 @@ impl Browser {
         &mut self,
         key: KeyEvent,
         history: &History,
-        journal: Option<&Journal>,
+        recording: Option<&Recording>,
         scopes: &[Scope],
+        hits: &HitAreas,
     ) -> Request {
         match (&self.field, key.code) {
             (Field::Filter, KeyCode::Char('x'))
@@ -439,7 +453,7 @@ impl Browser {
                 return Request::Stay;
             }
             (Field::Filter, KeyCode::Tab) => {
-                let candidates = self.guided_choices(history, journal, scopes);
+                let candidates = self.guided_choices(history, recording, scopes);
                 if !self
                     .completion
                     .apply(&mut self.filter_values[self.filter_field], |_| candidates)
@@ -450,13 +464,9 @@ impl Browser {
             }
             (Field::Advanced, KeyCode::Tab) => {
                 self.completion.apply(&mut self.filter_edit, |input| {
-                    filter_candidates(input, history, journal, scopes)
+                    filter_candidates(input, history, recording, scopes)
                 });
                 self.message.clear();
-                return Request::Stay;
-            }
-            (Field::Path, KeyCode::Tab) => {
-                self.completion.apply(&mut self.path, completion::paths);
                 return Request::Stay;
             }
             _ => self.completion.reset(),
@@ -473,8 +483,8 @@ impl Browser {
                     self.field = Field::List;
                     self.row = 0;
                     self.message.clear();
-                    return if journal.is_some() {
-                        Request::RefreshJournal
+                    return if recording.is_some() {
+                        Request::RefreshRecording
                     } else {
                         Request::Stay
                     };
@@ -490,16 +500,6 @@ impl Browser {
                 KeyCode::Esc => {
                     self.field = Field::List;
                     self.message.clear();
-                }
-                KeyCode::Enter => {
-                    let result = self.save(history, journal);
-                    self.message = match result {
-                        Ok(()) => {
-                            self.field = Field::List;
-                            return Request::Saved(self.path.clone());
-                        }
-                        Err(error) => format!("Export failed: {error}"),
-                    };
                 }
                 KeyCode::Backspace => {
                     input.pop();
@@ -529,22 +529,16 @@ impl Browser {
                 self.row = 0;
                 self.page = None;
             }
-            KeyCode::F(4) => {
-                self.field = Field::Path;
-                self.message.clear();
-            }
             KeyCode::Char('/') => self.begin_filter(false),
             KeyCode::F(5) => self.begin_filter(true),
-            KeyCode::Tab if self.page.is_some() => self.bytes_only = !self.bytes_only,
+            KeyCode::Tab if self.page.is_some() => self.toggle_detail(),
             KeyCode::Enter => {
                 if self.page.take().is_none() {
                     if let Ok(records) = filtered(history, &self.filter, self.sort) {
                         if let Some(packet) =
                             records.get(self.row.min(records.len().saturating_sub(1)))
                         {
-                            self.frozen = Some(packet.id);
-                            self.page = Some(0);
-                            self.bytes_only = false;
+                            self.open_detail(self.row.min(records.len() - 1), packet.id);
                         }
                     }
                 }
@@ -563,11 +557,36 @@ impl Browser {
                     KeyCode::Home => isize::MIN,
                     _ => isize::MAX,
                 };
-                if let Some(page) = self.page {
-                    let total = self
-                        .detail(history)
-                        .map_or(1, |packet| packet.bytes().len().div_ceil(64).max(1));
-                    self.page = Some(page.saturating_add_signed(movement).min(total - 1));
+                if let Some(position) = self.page {
+                    let (position, last, movement) = if self.bytes_only {
+                        let step = hits.page_bytes.max(1);
+                        let last = self
+                            .detail(history)
+                            .map_or(0, |p| p.bytes().len().saturating_sub(1) / step);
+                        (position / step, last, movement.clamp(-1, 1))
+                    } else {
+                        let rows = hits.detail_rows.max(1);
+                        let movement = match key.code {
+                            KeyCode::PageUp => -(rows as isize),
+                            KeyCode::PageDown => rows as isize,
+                            _ => movement,
+                        };
+                        let last = hits.detail_max_scroll;
+                        (position, last, movement)
+                    };
+                    let position = match key.code {
+                        KeyCode::Home => 0,
+                        KeyCode::End => last,
+                        _ => position.saturating_add_signed(movement).min(last),
+                    };
+                    self.page = Some(
+                        position
+                            * if self.bytes_only {
+                                hits.page_bytes.max(1)
+                            } else {
+                                1
+                            },
+                    );
                 } else {
                     let count = filtered(history, &self.filter, self.sort)
                         .map_or(0, |records| records.len());
@@ -583,60 +602,140 @@ impl Browser {
         Request::Stay
     }
 
+    fn toggle_detail(&mut self) {
+        self.bytes_only = !self.bytes_only;
+        self.page = Some(0);
+    }
+
+    fn open_detail(&mut self, row: usize, packet: u64) {
+        self.row = row;
+        self.frozen = Some(packet);
+        self.page = Some(0);
+        self.bytes_only = false;
+    }
+
     fn detail<'a>(&self, history: &'a History) -> Option<&'a Packet> {
         let id = self.frozen?;
         history.packets.iter().find(|packet| packet.id == id)
     }
 
-    fn save(&self, history: &History, journal: Option<&Journal>) -> Result<(), String> {
-        let mut archive = Vec::new();
-        let packets = if let Some(journal) = journal {
-            let filter = Filter::parse(&self.filter)?;
-            journal
-                .records(|packet| {
-                    if filter.matches(&packet) {
-                        archive.push(packet);
-                    }
-                })
-                .map_err(|error| error.to_string())?;
-            let mut packets: Vec<_> = archive.iter().collect();
-            sort_records(&mut packets, self.sort);
-            packets
-        } else {
-            filtered(history, &self.filter, self.sort)?
-        };
-        export::save(
-            Path::new(&self.path),
-            &Document {
-                format_version: 1,
-                source: if journal.is_some() {
-                    "scope_journal"
-                } else {
-                    "manual_capture"
-                },
-                scope: journal.map(Journal::scope_label),
-                selection: journal.and_then(Journal::component_label),
-                filter: &self.filter,
-                sort: self.sort,
-                evicted: if journal.is_some() {
-                    0
-                } else {
-                    history.evicted
-                },
-                queue_dropped: journal
-                    .map_or_else(|| history.queue_dropped(), Journal::queue_dropped),
-                kernel_dropped_reported: history.kernel_dropped,
-                packets,
+    fn export_document(&self, history: &History, recording: Option<&Recording>) -> Document {
+        Document {
+            format_version: 1,
+            source: if recording.is_some() {
+                "scope_history"
+            } else {
+                "manual_capture"
             },
-        )
-        .map_err(|error| error.to_string())
+            scope: recording.map(|recording| recording.scope_label().into()),
+            selection: recording.and_then(Recording::component_label),
+            filter: self.filter.clone(),
+            sort: self.sort,
+            evicted: if recording.is_some() {
+                0
+            } else {
+                history.evicted
+            },
+            queue_dropped: recording
+                .map_or_else(|| history.queue_dropped(), Recording::queue_dropped),
+            kernel_dropped_reported: history.kernel_dropped,
+        }
     }
+
+    pub fn save_capture(&self, path: &Path, history: &History) -> io::Result<()> {
+        let records = filtered(history, &self.filter, self.sort).map_err(io::Error::other)?;
+        let document = self.export_document(history, None);
+        export::write_new(path, |out| {
+            stream_packets(out, &document, |write| {
+                for packet in records {
+                    write(packet)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub fn prepare_export(&self, recording: &Recording) -> io::Result<PacketExport> {
+        Ok(PacketExport {
+            document: self.export_document(&recording.recent, Some(recording)),
+            filter: Filter::parse(&self.filter).map_err(io::Error::other)?,
+            source: recording.export_source()?,
+        })
+    }
+}
+
+pub(super) struct PacketExport {
+    document: Document,
+    filter: Filter,
+    source: RecordedPackets,
+}
+
+impl PacketExport {
+    pub fn save(self, path: &Path) -> io::Result<()> {
+        let sort = self.document.sort;
+        export::write_new(path, |out| {
+            stream_packets(out, &self.document, |write| {
+                self.source.write_sorted(
+                    &self.filter,
+                    |packet| {
+                        let end = |endpoint, address: &Option<String>| {
+                            let (scope, link) = endpoint_key(endpoint);
+                            (scope.to_owned(), link.to_owned(), address.clone())
+                        };
+                        let group = match sort {
+                            Sort::Sender => {
+                                end(packet.sending_endpoint.as_ref(), &packet.metadata.source_ip)
+                            }
+                            Sort::Receiver => end(
+                                packet.receiving_endpoint.as_ref(),
+                                &packet.metadata.destination_ip,
+                            ),
+                            Sort::Protocol => {
+                                (packet.metadata.protocol.to_string(), String::new(), None)
+                            }
+                            _ => (String::new(), String::new(), None),
+                        };
+                        let stamp = (packet.unix_seconds, packet.nanoseconds);
+                        let stamp = if matches!(sort, Sort::Oldest) {
+                            stamp
+                        } else {
+                            (u32::MAX - stamp.0, u32::MAX - stamp.1)
+                        };
+                        (group, stamp)
+                    },
+                    |packet| write(&packet),
+                )
+            })
+        })
+    }
+}
+
+fn stream_packets(
+    out: &mut dyn Write,
+    document: &Document,
+    packets: impl FnOnce(&mut dyn FnMut(&Packet) -> io::Result<()>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut header = serde_json::to_vec_pretty(document)?;
+    header.truncate(header.len().saturating_sub(2)); // closing newline and brace
+    out.write_all(&header)?;
+    out.write_all(b",\n  \"packets\": [")?;
+    let mut first = true;
+    packets(&mut |packet| {
+        if !first {
+            out.write_all(b",")?;
+        }
+        out.write_all(b"\n    ")?;
+        serde_json::to_writer(&mut *out, packet)?;
+        first = false;
+        Ok(())
+    })?;
+    out.write_all(b"\n  ]\n}\n")
 }
 
 fn filter_candidates(
     input: &str,
     history: &History,
-    journal: Option<&Journal>,
+    recording: Option<&Recording>,
     scopes: &[Scope],
 ) -> Vec<Candidate> {
     let (before, token) = completion::token(input);
@@ -664,7 +763,7 @@ fn filter_candidates(
         .into(),
         "from" | "to" | "observed" => scopes
             .iter()
-            .filter(|scope| journal.is_none_or(|journal| journal.includes_scope(scope)))
+            .filter(|scope| recording.is_none_or(|recording| recording.includes_scope(scope)))
             .flat_map(|scope| {
                 let namespace = std::iter::once(scope.name.clone());
                 let interfaces = scope
@@ -680,7 +779,7 @@ fn filter_candidates(
         values.extend(completion::addresses(
             scopes
                 .iter()
-                .filter(|scope| journal.is_none_or(|journal| journal.includes_scope(scope))),
+                .filter(|scope| recording.is_none_or(|recording| recording.includes_scope(scope))),
             false,
         ));
     }
@@ -787,26 +886,35 @@ pub(super) fn render(
     area: Rect,
     browser: &Browser,
     history: &History,
-    journal: Option<&Journal>,
+    recording: Option<&Recording>,
     scopes: &[Scope],
 ) -> HitAreas {
     let body = area;
     if matches!(browser.field, Field::Filter) {
-        return draw_filter(frame, body, browser, history, journal, scopes);
+        return draw_filter(frame, body, browser, history, recording, scopes);
+    }
+    if let Some(position) = browser.page {
+        return draw_detail(
+            frame,
+            body,
+            browser.detail(history),
+            position,
+            browser.bytes_only,
+        );
     }
     if body.height < 4 {
         return HitAreas::default();
     }
     let row = |offset| Rect::new(body.x, body.y + offset, body.width, 1);
-    let status = if let Some(journal) = journal {
-        if journal.enabled() {
+    let status = if let Some(recording) = recording {
+        if recording.enabled() {
             format!(
-                "Journal on · {} namespace listeners · {}",
-                journal.listeners(),
-                journal.scope_label()
+                "Recording on · {} namespace listeners · {}",
+                recording.listeners(),
+                recording.scope_label()
             )
         } else {
-            "Journal paused".into()
+            "Recording paused".into()
         }
     } else {
         history.active().map_or_else(
@@ -816,7 +924,7 @@ pub(super) fn render(
     };
     let records = filtered(history, &browser.filter, browser.sort);
     let matches = records.as_ref().map_or(0, |items| items.len());
-    let count = if journal.is_some() {
+    let count = if recording.is_some() {
         format!("{matches} packets")
     } else {
         format!(
@@ -830,7 +938,7 @@ pub(super) fn render(
         row(0),
     );
     let sort = browser.sort.label();
-    let toggle = if journal.is_some() {
+    let toggle = if recording.is_some() {
         "Pause/Resume"
     } else {
         "Capture"
@@ -843,10 +951,6 @@ pub(super) fn render(
         row(1),
     );
     let input = match browser.field {
-        Field::Path => format!(
-            "Save: {}▏",
-            tail(&browser.path, body.width.saturating_sub(7))
-        ),
         Field::Advanced => format!(
             "Filter: {}▏",
             tail(&browser.filter_edit, body.width.saturating_sub(9))
@@ -869,12 +973,10 @@ pub(super) fn render(
     let error = !browser.message.is_empty();
     let footer = if error {
         browser.message.as_str()
-    } else if let Some(journal) = journal.filter(|j| !j.notice.is_empty()) {
-        &journal.notice
+    } else if let Some(recording) = recording.filter(|j| !j.notice.is_empty()) {
+        &recording.notice
     } else if !history.notice.is_empty() {
         &history.notice
-    } else if matches!(browser.field, Field::Path) {
-        "Enter saves matching records · Tab completes the path · Ctrl-U clears"
     } else if matches!(browser.field, Field::Advanced) {
         "Tab completes · Enter applies · Esc cancels"
     } else {
@@ -904,7 +1006,7 @@ pub(super) fn render(
             .completion
             .active(&browser.filter_edit)
             .map(<[_]>::to_vec)
-            .unwrap_or_else(|| filter_candidates(&browser.filter_edit, history, journal, scopes));
+            .unwrap_or_else(|| filter_candidates(&browser.filter_edit, history, recording, scopes));
         let selected = browser
             .completion
             .selected(&browser.filter_edit)
@@ -912,74 +1014,11 @@ pub(super) fn render(
         completion::menu(frame, results, &choices, selected);
         return HitAreas::default();
     }
-    if let Some(page) = browser.page {
-        let mut lines = Vec::new();
-        if let Some(packet) = browser.detail(history) {
-            lines.push(Line::styled(packet.timestamp_utc.as_str(), theme::HEADING));
-            if !browser.bytes_only {
-                lines.push(Line::raw(summary(packet, false)));
-                lines.push(Line::raw(format!(
-                    "Link type {} · captured {}/{} bytes",
-                    packet.link_type, packet.captured_length, packet.original_length
-                )));
-                let meta = &packet.metadata;
-                if let (Some(source), Some(destination)) = (&meta.source_mac, &meta.destination_mac)
-                {
-                    lines.push(Line::raw(format!("MAC {source} → {destination}")));
-                }
-                if let Some(ttl) = meta.hop_limit {
-                    lines.push(Line::raw(format!(
-                        "TTL/hop limit {ttl} · VLAN tags {:?}",
-                        meta.vlan_ids
-                    )));
-                }
-                if let (Some(flags), Some(seq), Some(ack)) =
-                    (meta.tcp_flags, meta.tcp_sequence, meta.tcp_acknowledgment)
-                {
-                    lines.push(Line::raw(format!(
-                        "TCP flags {flags:#05x} · seq {seq} · ack {ack}"
-                    )));
-                } else if let (Some(kind), Some(code)) = (meta.icmp_type, meta.icmp_code) {
-                    lines.push(Line::raw(format!("ICMP type {kind} · code {code}")));
-                } else if let Some(length) = meta.udp_length {
-                    lines.push(Line::raw(format!("UDP length {length}")));
-                } else if let Some(operation) = meta.arp_operation {
-                    lines.push(Line::raw(format!("ARP operation {operation}")));
-                }
-            }
-            let start = page * 64;
-            lines.push(Line::styled(
-                format!("Bytes at offset {start}  ·  ↑/↓ page  ·  Tab toggles headers"),
-                theme::MUTED,
-            ));
-            for (index, chunk) in packet
-                .bytes()
-                .get(start..)
-                .unwrap_or_default()
-                .chunks(16)
-                .take(4)
-                .enumerate()
-            {
-                lines.push(Line::raw(format!(
-                    "{:06x}  {}",
-                    start + index * 16,
-                    chunk
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )));
-            }
-        } else {
-            lines.push(Line::raw("This packet is no longer retained."));
-        }
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), results);
-        return HitAreas::default();
-    }
 
+    let mut hits = HitAreas::default();
     match records {
         Ok(records) if records.is_empty() => frame.render_widget(
-            Line::raw(if journal.is_some() {
+            Line::raw(if recording.is_some() {
                 "No matching packets in this scope."
             } else {
                 "No matching packets. Select an interface or connection and press F2."
@@ -1004,6 +1043,8 @@ pub(super) fn render(
                 } else {
                     text
                 };
+                let bounds = row(start + (index - first) as u16);
+                hits.packets.push((bounds, index, packet.id));
                 frame.render_widget(
                     Line::styled(
                         line,
@@ -1013,13 +1054,236 @@ pub(super) fn render(
                             Default::default()
                         },
                     ),
-                    row(start + (index - first) as u16),
+                    bounds,
                 );
             }
         }
         Err(error) => frame.render_widget(Line::raw(error), results),
     }
-    HitAreas::default()
+    hits
+}
+
+fn detail_lines(packet: &Packet) -> Vec<Line<'static>> {
+    let meta = &packet.metadata;
+    let heading = |label: &'static str| Line::styled(label, theme::HEADING);
+    let property = |label: &'static str, value: String| {
+        Line::from(vec![
+            ratatui::text::Span::styled(format!("  {label:<11} "), theme::MUTED),
+            ratatui::text::Span::raw(value),
+        ])
+    };
+    let link_type = match packet.link_type {
+        1 => "Ethernet",
+        101 => "Raw IP",
+        113 => "Linux cooked",
+        276 => "Linux cooked v2",
+        _ => "Other",
+    };
+    let mut lines = vec![
+        heading("Capture"),
+        property("Time (UTC)", packet.timestamp_utc.clone()),
+        property(
+            "Observed",
+            format!(
+                "{}/{}  ·  ifindex {}",
+                packet.observed.namespace, packet.observed.interface, packet.observed_ifindex
+            ),
+        ),
+        property(
+            "Frame",
+            format!(
+                "{} / {} bytes",
+                packet.captured_length, packet.original_length
+            ),
+        ),
+        property("Link type", format!("{} · {link_type}", packet.link_type)),
+        Line::default(),
+        heading("Endpoints"),
+        property(
+            "Source",
+            display_end(
+                packet.sending_endpoint.as_ref(),
+                meta.source_ip.as_deref(),
+                meta.source_mac.as_deref(),
+                meta.source_port,
+            ),
+        ),
+        property(
+            "Destination",
+            display_end(
+                packet.receiving_endpoint.as_ref(),
+                meta.destination_ip.as_deref(),
+                meta.destination_mac.as_deref(),
+                meta.destination_port,
+            ),
+        ),
+    ];
+    if packet.veth_peer_inferred {
+        lines.push(property("Peer", "Inferred from the veth connection".into()));
+    }
+    lines.extend([Line::default(), heading("Decoded headers")]);
+    for (name, value) in [
+        ("Source MAC", meta.source_mac.clone()),
+        ("Dest. MAC", meta.destination_mac.clone()),
+        ("EtherType", meta.ethertype.map(|n| format!("0x{n:04x}"))),
+        (
+            "VLAN",
+            (!meta.vlan_ids.is_empty()).then(|| {
+                meta.vlan_ids
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }),
+        ),
+        ("IP protocol", meta.ip_protocol.map(|n| n.to_string())),
+        ("Hop limit", meta.hop_limit.map(|n| n.to_string())),
+        (
+            "IP class",
+            meta.ip_traffic_class.map(|n| format!("0x{n:02x}")),
+        ),
+        ("IPv4 ID", meta.ipv4_id.map(|n| format!("0x{n:04x}"))),
+        ("TCP flags", meta.tcp_flags.map(|n| format!("0x{n:03x}"))),
+        ("TCP seq", meta.tcp_sequence.map(|n| n.to_string())),
+        ("TCP ACK", meta.tcp_acknowledgment.map(|n| n.to_string())),
+        ("TCP window", meta.tcp_window.map(|n| n.to_string())),
+        ("UDP length", meta.udp_length.map(|n| n.to_string())),
+        ("ICMP type", meta.icmp_type.map(|n| n.to_string())),
+        ("ICMP code", meta.icmp_code.map(|n| n.to_string())),
+        ("ARP op", meta.arp_operation.map(|n| n.to_string())),
+    ] {
+        if let Some(value) = value {
+            lines.push(property(name, value));
+        }
+    }
+    lines
+}
+
+fn draw_detail(
+    frame: &mut Frame,
+    area: Rect,
+    packet: Option<&Packet>,
+    position: usize,
+    bytes: bool,
+) -> HitAreas {
+    let mut hits = HitAreas::default();
+    if area.height < 3 {
+        return hits;
+    }
+    let row = |offset| Rect::new(area.x, area.y + offset, area.width, 1);
+    let Some(packet) = packet else {
+        frame.render_widget(
+            Line::raw("This packet has left the cache.  Esc returns to packets."),
+            row(0),
+        );
+        return hits;
+    };
+    let direction = match packet.direction {
+        Direction::In => "IN",
+        Direction::Out => "OUT",
+    };
+    frame.render_widget(
+        Line::styled(
+            format!(
+                "{direction} {}    {} bytes",
+                packet.metadata.protocol, packet.captured_length
+            ),
+            theme::FOCUSED,
+        ),
+        row(0),
+    );
+    let [summary_tab, bytes_tab, _] = Layout::horizontal([
+        Constraint::Length(13),
+        Constraint::Length(10),
+        Constraint::Min(0),
+    ])
+    .areas(row(1));
+    hits.summary_tab = summary_tab;
+    hits.bytes_tab = bytes_tab;
+    for (label, active, bounds) in [
+        ("Summary", !bytes, summary_tab),
+        ("Bytes", bytes, bytes_tab),
+    ] {
+        let label = if active {
+            format!("[ {label} ]")
+        } else {
+            format!("  {label}")
+        };
+        frame.render_widget(
+            Line::styled(label, if active { theme::FOCUSED } else { theme::MUTED }),
+            bounds,
+        );
+    }
+    let visible = usize::from(area.height.saturating_sub(3));
+    if bytes {
+        let foot = row(area.height - 1);
+        let stride = match area.width {
+            142.. => 32,
+            55.. => 16,
+            30.. => 8,
+            _ => 4,
+        };
+        hits.page_bytes = stride * visible;
+        let max = packet.bytes().len().saturating_sub(1);
+        let page = hits.page_bytes.max(1);
+        let offset = position.min(max) / page * page;
+        let end = (offset + hits.page_bytes).min(packet.bytes().len());
+        for (index, chunk) in packet.bytes()[offset..end].chunks(stride).enumerate() {
+            let hex = chunk
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut spans = vec![
+                ratatui::text::Span::styled(
+                    format!("{:06x}  ", offset + index * stride),
+                    theme::MUTED,
+                ),
+                ratatui::text::Span::raw(format!("{hex:<width$}", width = stride * 3 - 1)),
+            ];
+            if area.width >= 72 {
+                let ascii: String = chunk
+                    .iter()
+                    .map(|&byte| {
+                        if (0x20..=0x7e).contains(&byte) {
+                            char::from(byte)
+                        } else {
+                            '·'
+                        }
+                    })
+                    .collect();
+                spans.push(ratatui::text::Span::styled(
+                    format!("  │{ascii}│"),
+                    theme::MUTED,
+                ));
+            }
+            frame.render_widget(Line::from(spans), row(2 + index as u16));
+        }
+        frame.render_widget(
+            Line::styled(
+                format!(
+                    "Bytes {offset}–{end} / {}   ↑↓ page · Tab summary",
+                    packet.bytes().len()
+                ),
+                theme::MUTED,
+            ),
+            foot,
+        );
+    } else {
+        let details = Paragraph::new(detail_lines(packet)).wrap(Wrap { trim: false });
+        hits.detail_rows = visible;
+        hits.detail_max_scroll = details.line_count(area.width).saturating_sub(visible);
+        let first = position.min(hits.detail_max_scroll) as u16;
+        frame.render_widget(
+            details.scroll((first, 0)),
+            Rect::new(area.x, area.y + 2, area.width, visible as u16),
+        );
+        frame.render_widget(
+            Line::styled("↑↓ Scroll · Tab bytes · Esc back", theme::MUTED),
+            row(area.height - 1),
+        );
+    }
+    hits
 }
 
 fn draw_filter(
@@ -1027,7 +1291,7 @@ fn draw_filter(
     area: Rect,
     browser: &Browser,
     history: &History,
-    journal: Option<&Journal>,
+    recording: Option<&Recording>,
     scopes: &[Scope],
 ) -> HitAreas {
     let mut hits = HitAreas::default();
@@ -1041,7 +1305,7 @@ fn draw_filter(
         .completion
         .active(value)
         .map(<[_]>::to_vec)
-        .unwrap_or_else(|| browser.guided_choices(history, journal, scopes));
+        .unwrap_or_else(|| browser.guided_choices(history, recording, scopes));
     let suggestion_space = (options.len().min(4) as u16).min((area.height - 3) / 2);
     let field_space = (area.height - 2 - suggestion_space).min(FILTER_FIELDS.len() as u16);
     let first = browser
@@ -1120,6 +1384,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packet_details_wrap_and_hex_paging_uses_the_visible_viewport() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(105, 20)).unwrap();
+        let mut history = History::default();
+        history.remember(crate::packet::test_packet(vec![b'A'; 390]));
+        let mut browser = Browser::default();
+        let mut hits = HitAreas::default();
+        browser.key(KeyEvent::from(KeyCode::Enter), &history, None, &[], &hits);
+        terminal
+            .draw(|f| hits = render(f, f.area(), &browser, &history, None, &[]))
+            .unwrap();
+        assert!(hits.detail_rows > 0);
+        browser.key(KeyEvent::from(KeyCode::Tab), &history, None, &[], &hits);
+        terminal
+            .draw(|f| hits = render(f, f.area(), &browser, &history, None, &[]))
+            .unwrap();
+        assert_eq!(hits.page_bytes, 17 * 16);
+        browser.key(
+            KeyEvent::from(KeyCode::PageDown),
+            &history,
+            None,
+            &[],
+            &hits,
+        );
+        assert_eq!(browser.page, Some(17 * 16));
+        terminal
+            .draw(|f| hits = render(f, f.area(), &browser, &history, None, &[]))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let line: String = (0..105).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert!(line.starts_with("000110") && line.contains("│AAAAAAAAAAAAAAAA│"));
+    }
+
+    #[test]
     fn guided_filter_applies_completed_values_and_cancel_keeps_previous_filter() {
         let mut browser = Browser::default();
         let snapshot = crate::model::demo();
@@ -1130,6 +1428,7 @@ mod tests {
                 &history,
                 None,
                 &snapshot.scopes,
+                &HitAreas::default(),
             );
         };
         press(&mut browser, KeyCode::Char('/'));

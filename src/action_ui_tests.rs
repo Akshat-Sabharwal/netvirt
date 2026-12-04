@@ -239,7 +239,19 @@ fn partial_interface_and_namespace_values_complete_with_tab() {
     let Stage::Options(form) = &wizard.stage else {
         panic!("expected form")
     };
-    assert_ne!(form.field, 1);
+    assert_eq!(form.field, 1);
+    assert_ne!(form.values[1], "orange");
+    wizard.key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &HitAreas::default(),
+        scope,
+        &snapshot.scopes,
+        "",
+    );
+    let Stage::Options(form) = &wizard.stage else {
+        panic!("expected form")
+    };
+    assert_eq!(form.field, 2);
 
     let mut form = Form::new(Action::AddAddress, scope, "");
     form.field = 1;

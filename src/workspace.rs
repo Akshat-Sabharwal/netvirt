@@ -18,15 +18,17 @@ pub(super) enum View {
     Explorer,
     Traffic,
     Output,
+    Guides,
 }
 
 impl View {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Topology,
         Self::Inspector,
         Self::Explorer,
         Self::Traffic,
         Self::Output,
+        Self::Guides,
     ];
 
     pub fn label(self) -> &'static str {
@@ -36,6 +38,7 @@ impl View {
             Self::Explorer => "Network Explorer",
             Self::Traffic => "Traffic",
             Self::Output => "Command output",
+            Self::Guides => "Guides",
         }
     }
 
@@ -46,6 +49,7 @@ impl View {
             Self::Explorer => Size(26, 7),
             Self::Traffic => Size(32, 10),
             Self::Output => Size(24, 7),
+            Self::Guides => Size(30, 9),
         }
     }
 
@@ -56,6 +60,7 @@ impl View {
             Self::Explorer => Size(38, 14),
             Self::Traffic => Size(50, 17),
             Self::Output => Size(46, 12),
+            Self::Guides => Size(54, 20),
         }
     }
 }
@@ -556,6 +561,10 @@ impl Workspace {
 
     pub fn show_output(&mut self) -> usize {
         self.show(View::Output, Axis::Rows)
+    }
+
+    pub fn show_guides(&mut self) -> usize {
+        self.show(View::Guides, Axis::Columns)
     }
 
     fn show(&mut self, view: View, axis: Axis) -> usize {

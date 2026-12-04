@@ -96,19 +96,20 @@ def workspace(container):
             assert palette["colors"][0] == [255, 190, 80]
 
             export_path = "/tmp/vis-virt-net-live.json"
-            terminal.keys("e", "C-u")
+            terminal.keys("F7", "F4", "Down", "Down", "C-u")
             terminal.text(export_path)
-            terminal.expect("Export JSON", "Global inventory")
+            terminal.expect("Traffic / Export", "Global inventory")
             terminal.keys("Enter")
-            terminal.expect("Exported to /tmp/vis-virt-net-live.json", absent=("Export JSON",))
+            terminal.expect("Exported to /tmp/vis-virt-net-live.json", absent=("Traffic / Export",))
             document = json.loads(host("cat", export_path))
             assert document["inventory"]["scopes"][0]["current"]
-            print("PASS live theme preview, persisted preset, and JSON export")
+            terminal.keys("X")
+            print("PASS live theme preview, persisted preset, and Traffic inventory export")
 
-            terminal.keys("t")
-            terminal.expect("Tour · 1 of 6", "Find your way")
-            terminal.keys("Enter")
-            terminal.expect("Tour · 2 of 6", "Create a two-namespace lab")
+            terminal.keys("F1")
+            terminal.expect("Guides", "Layout and navigation")
+            terminal.keys(*(["Down"] * 5), "Enter")
+            terminal.expect("Panes › Traffic", "Record and select")
             terminal.escape()
 
             def action(verb, resource, operation, name):
@@ -229,7 +230,7 @@ def workspace(container):
             tcpdump_available = bool(host("sh", "-c", "command -v tcpdump || true").strip())
             if tcpdump_available:
                 terminal.keys("F7")
-                terminal.expect("Traffic ▾", "Journal on · 3 namespace listeners")
+                terminal.expect("Traffic ▾", "Recording on · 3 namespace listeners")
                 terminal.expect("• beta/b0")
                 sleep(0.4)
                 ip("netns", "exec", "beta", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1")
@@ -240,20 +241,26 @@ def workspace(container):
                     terminal.keys("Tab")
                 terminal.expect("observed=beta/b0 type=ICMP direction=out")
                 terminal.keys("Enter", "F4", "C-u")
-                journal_export = "/tmp/vis-virt-net-journal.json"
-                terminal.text(journal_export)
+                history_export = "/tmp/vis-virt-net-history.json"
+                terminal.text(history_export)
                 terminal.keys("Enter")
-                terminal.expect(f"Exported to {journal_export}")
-                journal = json.loads(host("cat", journal_export))
-                assert journal["source"] == "scope_journal"
-                assert journal["scope"] == "All" and journal["selection"] == "beta/b0"
-                assert len(journal["packets"]) >= 3
+                terminal.expect(f"Exported to {history_export}")
+                history = json.loads(host("cat", history_export))
+                assert history["source"] == "scope_history"
+                assert history["scope"] == "All" and history["selection"] == "beta/b0"
+                assert len(history["packets"]) >= 3
                 assert all(p["link_type"] == 276 and p["observed"] == {"namespace": "beta", "interface": "b0"}
-                           and p["direction"] == "out" for p in journal["packets"])
-                persisted = host("cat", "/var/lib/vis-virt-net/packet-journal.jsonl")
+                           and p["direction"] == "out" for p in history["packets"])
+                persisted = host("cat", "/var/lib/vis-virt-net/packet-history.jsonl")
                 assert any(p["observed"]["namespace"] == "beta" for p in map(json.loads, persisted.splitlines()))
+                archive = "/tmp/vis-virt-net-archive.jsonl"
+                terminal.keys("F4", "Down", "C-u")
+                terminal.text(archive)
+                terminal.keys("Enter")
+                terminal.expect(f"Exported to {archive}")
+                assert host("cat", archive).startswith(persisted)
                 terminal.escape()
-                print("PASS automatic scoped journal and filtered on-disk export")
+                print("PASS automatic scoped history and filtered on-disk export")
                 terminal.keys("F6", "F2")
                 terminal.expect("Capturing beta/b0")
                 sleep(0.4)
@@ -264,9 +271,9 @@ def workspace(container):
                 terminal.keys("Enter", "F3")
                 terminal.expect("F3 Oldest", "OUT ICMP", absent=("IN ICMP",))
                 terminal.keys("Enter")
-                terminal.expect("Link type 1")
+                terminal.expect("[ Summary ]", "Link type", "1 · Ethernet", "Endpoints")
                 terminal.keys("Tab")
-                terminal.expect("Bytes at offset 0")
+                terminal.expect("Bytes 0–", "000000")
                 terminal.keys("Enter", "F4", "C-u")
                 packets_path = "/tmp/vis-virt-net-packets.json"
                 terminal.text(packets_path)
@@ -360,7 +367,7 @@ def workspace(container):
             terminal.expect("Scope beta ▾", "╭ workload", "nested0", "[RT", absent=("╭ current", "╭ alpha", "╭ beta", "Scope stack"))
             if tcpdump_available:
                 terminal.keys("F7")
-                terminal.expect("Journal on · 2 namespace listeners")
+                terminal.expect("Recording on · 2 namespace listeners")
                 terminal.keys("/", "C-x")
                 terminal.expect("Filter packets", "Protocol", "Direction")
                 terminal.text("ICMP")
@@ -373,7 +380,7 @@ def workspace(container):
                 ip("netns", "exec", "beta.workload", "ping", "-n", "-c", "2", "-i", "0.2", "-W", "1", "127.0.0.1")
                 terminal.expect("ICMP", "beta.workload/lo (127.0.0.1)")
                 terminal.keys("X")
-                print("PASS automatic journal includes nested namespace traffic")
+                print("PASS automatic history includes nested namespace traffic")
             terminal.click("[○ nested0")
             terminal.expect("Namespace  beta.workload", "Scope beta ▾", "╭ workload")
             terminal.click("Scope beta ▾")
@@ -445,7 +452,7 @@ def workspace(container):
             terminal.expect("Namespace  alpha  (", "a0  ↔ beta / b0")
             terminal.keys("Enter")
             terminal.expect("Namespace  beta  (", "b0  ↔ alpha / a0")
-            print("PASS tour navigation, Network Explorer, peer navigation and inspector addresses")
+            print("PASS guides, Network Explorer, peer navigation and inspector addresses")
 
             for target in ("192.0.2.1", "fd00::1"):
                 action(("i", "Inspect"), 0, 0, "Ping")
@@ -505,7 +512,7 @@ def workspace(container):
 
         saved = json.loads(host("cat", "/var/lib/vis-virt-net/layout.json"))
         assert set(saved["views"]) == {"explorer", "inspector"}
-        restored = Terminal(Path(folder) / "restore.sock", ["docker", "exec", "-it", container, "/vis-virt-net", "--no-journal"])
+        restored = Terminal(Path(folder) / "restore.sock", ["docker", "exec", "-it", container, "/vis-virt-net", "--no-recording"])
         try:
             restored.expect("Network Explorer ▾", "Inspector ▾", absent=("Topology ▾",))
             restored.tmux("resize-window", "-t", "test", "-x", "34", "-y", "16")

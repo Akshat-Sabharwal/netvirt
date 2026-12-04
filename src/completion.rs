@@ -21,9 +21,18 @@ impl Cycle {
         input: &mut String,
         choices: impl FnOnce(&str) -> Vec<Candidate>,
     ) -> bool {
+        self.apply_at(input, 0, choices)
+    }
+
+    pub fn apply_at(
+        &mut self,
+        input: &mut String,
+        first: usize,
+        choices: impl FnOnce(&str) -> Vec<Candidate>,
+    ) -> bool {
         if self.choices.is_empty() || self.last != *input {
             self.choices = choices(input);
-            self.index = 0;
+            self.index = first % self.choices.len().max(1);
         } else {
             self.index = (self.index + 1) % self.choices.len();
         }

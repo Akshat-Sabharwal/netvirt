@@ -1,4 +1,4 @@
-//! The on-disk journal follows the workspace scope independently of manual capture.
+//! The on-disk packet history follows the workspace scope independently of manual capture.
 use crate::{
     model::{Scope, Snapshot},
     namespaces,
@@ -6,10 +6,12 @@ use crate::{
     packet_ui::Filter,
     CanvasFocus,
 };
+use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -19,11 +21,13 @@ use std::{
     },
 };
 
-const PATH: &str = "/var/lib/vis-virt-net/packet-journal.jsonl";
-const MAX_FILE: u64 = 64 * 1024 * 1024;
+const PATH: &str = "/var/lib/vis-virt-net/packet-history.jsonl";
+const LEGACY_PATH: &str = "/var/lib/vis-virt-net/packet-journal.jsonl";
+const SORT_RUN_RECORDS: usize = 65_536;
+static NEXT_SCRATCH_FILE: AtomicU64 = AtomicU64::new(0);
 type Namespace = (String, bool);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Component {
     Namespace { name: String, process: bool },
     Group(String),
@@ -59,14 +63,15 @@ impl Component {
     }
 }
 
-struct JournalView {
+#[derive(Clone)]
+struct RecordingView {
     scope: CanvasFocus,
     component: Option<Component>,
     interface_indexes: Vec<(Namespace, i64)>,
     filter: Filter,
 }
 
-impl JournalView {
+impl RecordingView {
     fn includes(&self, packet: &Packet) -> bool {
         matches_scope(&self.scope, packet)
             && self.component.as_ref().is_none_or(|item| {
@@ -84,12 +89,12 @@ impl JournalView {
     }
 }
 
-pub(super) struct Journal {
+pub(super) struct Recording {
     file: Option<File>,
     path: PathBuf,
     enabled: bool,
     size: u64,
-    view: Option<JournalView>,
+    view: Option<RecordingView>,
     pub recent: History,
     readers: HashMap<Namespace, Reader>,
     failed: HashSet<Namespace>,
@@ -99,12 +104,16 @@ pub(super) struct Journal {
     pub notice: String,
 }
 
-impl Default for Journal {
+impl Default for Recording {
     fn default() -> Self {
         let (tx, rx) = mpsc::sync_channel(256);
         Self {
             file: None,
-            path: PATH.into(),
+            path: if !Path::new(PATH).exists() && Path::new(LEGACY_PATH).exists() {
+                LEGACY_PATH.into()
+            } else {
+                PATH.into()
+            },
             enabled: false,
             size: 0,
             view: None,
@@ -120,7 +129,7 @@ impl Default for Journal {
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
-    fs::create_dir_all(path.parent().expect("journal has a parent"))?;
+    fs::create_dir_all(path.parent().expect("recording has a parent"))?;
     let mut file = OpenOptions::new()
         .read(true)
         .append(true)
@@ -131,7 +140,7 @@ fn open_append(path: &Path) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "journal is not a regular file",
+            "recording is not a regular file",
         ));
     }
     // A single writer keeps each record contiguous and prevents duplicate captures from two instances.
@@ -149,7 +158,7 @@ fn open_append(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-impl Journal {
+impl Recording {
     pub fn enable(&mut self) {
         self.notice.clear();
         self.failed.clear();
@@ -163,7 +172,7 @@ impl Journal {
                     self.size = size;
                 }
                 Err(error) => {
-                    self.notice = format!("Cannot open journal: {error}");
+                    self.notice = format!("Cannot open recording: {error}");
                     return;
                 }
             }
@@ -317,20 +326,15 @@ impl Journal {
             let Some(file) = &mut self.file else { continue };
             // The file offset provides a unique record identity across restarts.
             packet.id = self.size;
-            let result = (|| {
+            let result: io::Result<()> = (|| {
                 let mut line = serde_json::to_vec(&packet)?;
                 line.push(b'\n');
-                if self.size + line.len() as u64 > MAX_FILE {
-                    return Err(io::Error::other(
-                        "64 MiB limit reached. Archive or move the journal, then resume.",
-                    ));
-                }
                 file.write_all(&line)?;
                 self.size += line.len() as u64;
                 Ok(())
             })();
             if let Err(error) = result {
-                self.notice = format!("Journal paused: {error}");
+                self.notice = format!("Recording paused: {error}");
                 self.enabled = false;
                 self.file = None;
                 self.stop_readers();
@@ -372,7 +376,7 @@ impl Journal {
                 .collect(),
             _ => Vec::new(),
         };
-        let view = JournalView {
+        let view = RecordingView {
             scope,
             component,
             interface_indexes,
@@ -383,11 +387,12 @@ impl Journal {
                 self.recent.remember(packet);
             }
         }) {
-            self.notice = format!("Cannot read journal: {error}");
+            self.notice = format!("Cannot read recording: {error}");
         }
         self.view = Some(view);
     }
 
+    #[cfg(test)]
     pub fn records(&self, mut emit: impl FnMut(Packet)) -> io::Result<()> {
         let Some(view) = &self.view else {
             return Ok(());
@@ -398,31 +403,193 @@ impl Journal {
             }
         })
     }
+
+    pub fn export_source(&self) -> io::Result<RecordedPackets> {
+        let file = open_read(&self.path)?;
+        let size = file
+            .as_ref()
+            .map_or(Ok(0), |file| file.metadata().map(|meta| meta.len()))?;
+        Ok(RecordedPackets {
+            file,
+            size,
+            view: self.view.clone(),
+        })
+    }
 }
 
-impl Drop for Journal {
+pub(super) struct RecordedPackets {
+    file: Option<File>,
+    size: u64,
+    view: Option<RecordingView>,
+}
+
+impl RecordedPackets {
+    pub fn archive(self, out: &mut dyn Write) -> io::Result<()> {
+        if let Some(file) = self.file {
+            io::copy(&mut file.take(self.size), out)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_sorted<K: Ord + Serialize + DeserializeOwned>(
+        self,
+        filter: &Filter,
+        key: impl FnMut(&Packet) -> K,
+        write: impl FnMut(Packet) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.write_sorted_runs(filter, key, write, SORT_RUN_RECORDS)
+    }
+
+    fn write_sorted_runs<K: Ord + Serialize + DeserializeOwned>(
+        self,
+        filter: &Filter,
+        mut key: impl FnMut(&Packet) -> K,
+        mut write: impl FnMut(Packet) -> io::Result<()>,
+        run_size: usize,
+    ) -> io::Result<()> {
+        let (Some(file), Some(view)) = (self.file, self.view) else {
+            return Ok(());
+        };
+        let mut input = BufReader::new(file);
+        let mut line = String::new();
+        let mut index = Vec::new();
+        let mut runs = Vec::new();
+        let mut offset = 0;
+        // Index observation offsets and sort keys. Keep frame data out of the sort index.
+        while offset < self.size {
+            let read = input.read_line(&mut line)? as u64;
+            if read == 0 || offset + read > self.size {
+                break;
+            }
+            if let Ok(packet) = serde_json::from_str::<Packet>(&line) {
+                if view.includes(&packet) && filter.matches(&packet) {
+                    index.push((key(&packet), offset));
+                    if index.len() >= run_size {
+                        runs.push(spill_index(&mut index)?);
+                    }
+                }
+            }
+            offset += read;
+            line.clear();
+        }
+        let mut emit = |offset| {
+            input.seek(SeekFrom::Start(offset))?;
+            line.clear();
+            input.read_line(&mut line)?;
+            write(serde_json::from_str(&line)?)
+        };
+        if runs.is_empty() {
+            index.sort_unstable();
+            for (_, offset) in index {
+                emit(offset)?;
+            }
+            return Ok(());
+        }
+        if !index.is_empty() {
+            runs.push(spill_index(&mut index)?);
+        }
+        let mut next = BinaryHeap::new();
+        let mut scratch = String::new();
+        for (id, run) in runs.iter_mut().enumerate() {
+            if let Some(entry) = read_index::<K>(run, &mut scratch)? {
+                next.push(Reverse((entry, id)));
+            }
+        }
+        while let Some(Reverse(((_, offset), id))) = next.pop() {
+            emit(offset)?;
+            if let Some(entry) = read_index::<K>(&mut runs[id], &mut scratch)? {
+                next.push(Reverse((entry, id)));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn spill_index<K: Ord + Serialize>(entries: &mut Vec<(K, u64)>) -> io::Result<BufReader<File>> {
+    let mut writer = BufWriter::new(scratch_file()?);
+    entries.sort_unstable();
+    for entry in entries.drain(..) {
+        serde_json::to_writer(&mut writer, &entry)?;
+        writer.write_all(b"\n")?;
+    }
+    let mut file = writer.into_inner().map_err(|error| error.into_error())?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(BufReader::new(file))
+}
+
+fn scratch_file() -> io::Result<File> {
+    let dir = std::env::temp_dir();
+    if let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_TMPFILE)
+        .open(&dir)
+    {
+        return Ok(file);
+    }
+    for _ in 0..8 {
+        let id = NEXT_SCRATCH_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("vis-virt-net-sort-{}-{id}", std::process::id()));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                fs::remove_file(path)?;
+                return Ok(file);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("Could not create an export sort file"))
+}
+
+fn read_index<K: DeserializeOwned>(
+    run: &mut BufReader<File>,
+    line: &mut String,
+) -> io::Result<Option<(K, u64)>> {
+    line.clear();
+    if run.read_line(line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_str(line)?))
+}
+
+impl Drop for Recording {
     fn drop(&mut self) {
         self.stop_readers();
     }
 }
 
-fn scan(path: &Path, mut emit: impl FnMut(Packet)) -> io::Result<()> {
+fn open_read(path: &Path) -> io::Result<Option<File>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "journal is not a regular file",
+            "recording is not a regular file",
         ));
     }
-    for line in BufReader::new(file.take(MAX_FILE + 1)).lines() {
+    Ok(Some(file))
+}
+
+fn scan(path: &Path, mut emit: impl FnMut(Packet)) -> io::Result<()> {
+    let Some(file) = open_read(path)? else {
+        return Ok(());
+    };
+    for line in BufReader::new(file).lines() {
         // A power loss may leave an incomplete last record. Preserve it and load valid lines.
         if let Ok(packet) = serde_json::from_str::<Packet>(&line?) {
             emit(packet);
@@ -515,16 +682,39 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn reopening_appends_and_historical_descendants_still_match() {
-        let root = std::env::temp_dir().join(format!(
-            "vis-virt-net-journal-{}-{}",
+    fn temp_root() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "vis-virt-net-recording-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
+        ))
+    }
+
+    #[test]
+    fn recording_appends_past_the_previous_limit() {
+        let root = temp_root();
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("packets.jsonl");
+        let limit = 64 * 1024 * 1024;
+        let mut file = File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(limit)).unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+        let mut recording = Recording::default();
+        recording.path.clone_from(&path);
+        recording.enable();
+        recording.tx.send(fixture("lab")).unwrap();
+        recording.pause(&Snapshot::default());
+        assert!(fs::metadata(&path).unwrap().len() > limit + 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reopening_appends_and_historical_descendants_still_match() {
+        let root = temp_root();
         let path = root.join("packets.jsonl");
         let scope = CanvasFocus::Namespace {
             name: "lab".into(),
@@ -532,30 +722,45 @@ mod tests {
         };
         let empty = Snapshot::default();
         {
-            let mut journal = Journal::default();
-            journal.path.clone_from(&path);
-            journal.enable();
-            assert!(journal.enabled(), "{}", journal.notice);
-            journal.tx.send(fixture("lab.child")).unwrap();
-            journal.tx.send(fixture("laboratory")).unwrap();
-            journal.pause(&empty);
+            let mut recording = Recording::default();
+            recording.path.clone_from(&path);
+            recording.enable();
+            assert!(recording.enabled(), "{}", recording.notice);
+            recording.tx.send(fixture("lab.child")).unwrap();
+            recording.tx.send(fixture("laboratory")).unwrap();
+            recording.pause(&empty);
         }
         let original = fs::read(&path).unwrap();
         {
-            let mut journal = Journal::default();
-            journal.path.clone_from(&path);
-            journal.enable();
-            assert!(journal.enabled(), "{}", journal.notice);
-            journal.tx.send(fixture("lab")).unwrap();
-            journal.pause(&empty);
-            journal.open_view(scope.clone(), None, Filter::default(), &empty);
-            assert_eq!(journal.recent.packets.len(), 2);
+            let mut recording = Recording::default();
+            recording.path.clone_from(&path);
+            recording.enable();
+            assert!(recording.enabled(), "{}", recording.notice);
+            recording.tx.send(fixture("lab")).unwrap();
+            recording.pause(&empty);
+            recording.open_view(scope.clone(), None, Filter::default(), &empty);
+            assert_eq!(recording.recent.packets.len(), 2);
             let mut labels = Vec::new();
-            journal
+            recording
                 .records(|packet| labels.push(packet.observed.namespace))
                 .unwrap();
             assert_eq!(labels, ["lab.child", "lab"]);
-            journal.open_view(
+            let mut sorted = Vec::new();
+            recording
+                .export_source()
+                .unwrap()
+                .write_sorted_runs(
+                    &Filter::default(),
+                    |packet| packet.observed.namespace.clone(),
+                    |packet| {
+                        sorted.push(packet.observed.namespace);
+                        Ok(())
+                    },
+                    1,
+                )
+                .unwrap();
+            assert_eq!(sorted, ["lab", "lab.child"]);
+            recording.open_view(
                 scope,
                 Some(Component::Interfaces(vec![Endpoint {
                     namespace: "lab.child".into(),
@@ -564,12 +769,20 @@ mod tests {
                 Filter::default(),
                 &empty,
             );
-            assert_eq!(journal.recent.packets.len(), 1);
+            assert_eq!(recording.recent.packets.len(), 1);
             let mut labels = Vec::new();
-            journal
+            recording
                 .records(|packet| labels.push(packet.observed.namespace))
                 .unwrap();
             assert_eq!(labels, ["lab.child"]);
+            recording.recent.clear_cache();
+            let mut archive = Vec::new();
+            recording
+                .export_source()
+                .unwrap()
+                .archive(&mut archive)
+                .unwrap();
+            assert_eq!(archive, fs::read(&path).unwrap());
         }
         assert!(fs::read(&path).unwrap().starts_with(&original));
         fs::remove_dir_all(root).unwrap();

@@ -740,7 +740,7 @@ fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
     fixture.key(KeyCode::F(7));
     let screen = frame(&mut fixture.app, 160, 43).join("\n");
     assert!(screen.contains("Traffic ▾") && screen.contains("Scope blue ▾"));
-    assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
+    assert_eq!(fixture.app.recording_scope(), fixture.app.canvas_focus);
     let tab = fixture.app.hit.pane_scopes[View::Traffic as usize];
     click(
         &mut fixture.app,
@@ -751,7 +751,7 @@ fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
     fixture.key(KeyCode::Char(' '));
     fixture.key(KeyCode::Enter);
     assert!(
-        matches!(fixture.app.journal_scope(), CanvasFocus::Namespace { ref name, .. } if name == "orange")
+        matches!(fixture.app.recording_scope(), CanvasFocus::Namespace { ref name, .. } if name == "orange")
     );
     assert!(
         matches!(fixture.app.canvas_focus, CanvasFocus::Namespace { ref name, .. } if name == "blue")
@@ -760,7 +760,7 @@ fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
     fixture.key(KeyCode::Home);
     fixture.key(KeyCode::Enter);
     assert!(fixture.app.traffic_scope.is_none());
-    assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
+    assert_eq!(fixture.app.recording_scope(), fixture.app.canvas_focus);
     fixture.app.select_scope(1, Some("eth-blue".into()));
     assert_eq!(
         fixture.app.traffic_component().unwrap().label(),
@@ -776,7 +776,7 @@ fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
         MouseButton::Left,
     );
     assert!(fixture.app.traffic_component().is_none());
-    assert_eq!(fixture.app.journal_scope(), fixture.app.canvas_focus);
+    assert_eq!(fixture.app.recording_scope(), fixture.app.canvas_focus);
 }
 
 #[test]
@@ -1462,71 +1462,85 @@ fn network_explorer_preserves_interface_addresses_and_bridge_ports_in_the_inspec
 }
 
 #[test]
-fn tour_opens_at_the_start_moves_back_and_never_queues_commands() {
+fn guides_open_fullscreen_and_can_be_added_as_a_pane() {
     let mut fixture = Fixture::new();
-    fixture.key(KeyCode::Char('t'));
-    let start = frame(&mut fixture.app, 80, 24).join("\n");
-    assert!(start.contains("Tour · 1 of 6") && start.contains("Find your way"));
+    fixture.key(KeyCode::F(1));
+    let start = frame(&mut fixture.app, 112, 31);
+    assert!(start.join("\n").contains("Layout and navigation"));
+    assert!(!start.join("\n").contains("Topology ▾"));
+    click(
+        &mut fixture.app,
+        position(&start, "Traffic"),
+        MouseButton::Left,
+    );
+    let article = frame(&mut fixture.app, 112, 31).join("\n");
+    assert!(article.contains("Panes › Traffic") && article.contains("Record and select"));
+    fixture.key(KeyCode::Char('p'));
+    assert_eq!(fixture.app.workspace.focused_view(), View::Guides);
+    assert!(matches!(fixture.app.mode, Mode::Normal));
+    assert!(frame(&mut fixture.app, 160, 42)
+        .join("\n")
+        .contains("Panes › Traffic"));
+    assert!(fixture.commands.try_recv().is_err());
+}
+
+#[test]
+fn guides_support_keyboard_topics_and_article_scrolling_in_small_panes() {
+    let mut fixture = Fixture::new();
+    fixture.key(KeyCode::F(1));
+    frame(&mut fixture.app, 44, 13);
+    for _ in 0..5 {
+        fixture.key(KeyCode::Down);
+    }
     fixture.key(KeyCode::Enter);
-    assert!(frame(&mut fixture.app, 80, 24)
+    assert!(frame(&mut fixture.app, 44, 13)
         .join("\n")
-        .contains("Create a two-namespace lab"));
+        .contains("Panes › Traffic"));
+    fixture.key(KeyCode::End);
+    assert!(frame(&mut fixture.app, 44, 13)
+        .join("\n")
+        .contains("four hours"));
     fixture.key(KeyCode::Left);
-    assert!(frame(&mut fixture.app, 80, 24)
+    assert!(!frame(&mut fixture.app, 44, 13)
         .join("\n")
-        .contains("Find your way"));
+        .contains("Panes › Traffic"));
     fixture.key(KeyCode::Esc);
     assert!(matches!(fixture.app.mode, Mode::Normal));
-    assert!(fixture.commands.try_recv().is_err());
 }
 
 #[test]
-fn tour_mouse_controls_advance_close_and_leave_the_topology_selected() {
-    let mut fixture = Fixture::new();
-    fixture.app.select_node(Node::Link("veth-host".into()));
-    let lines = frame(&mut fixture.app, 112, 31);
-    click(
-        &mut fixture.app,
-        position(&lines, " Tour "),
-        MouseButton::Left,
-    );
-    for page in 1..6 {
-        let lines = frame(&mut fixture.app, 112, 31);
-        assert!(lines.join("\n").contains(&format!("Tour · {page} of 6")));
-        click(
-            &mut fixture.app,
-            position(&lines, "[ Next ]"),
-            MouseButton::Left,
-        );
-    }
-    let lines = frame(&mut fixture.app, 112, 31);
-    assert!(lines
-        .join("\n")
-        .contains("Use native commands and clean up"));
-    click(
-        &mut fixture.app,
-        position(&lines, "[ Done ]"),
-        MouseButton::Left,
-    );
-    assert!(matches!(fixture.app.mode, Mode::Normal));
-    assert_eq!(fixture.app.selected, Node::Link("veth-host".into()));
-    assert!(fixture.commands.try_recv().is_err());
-}
-
-#[test]
-fn compact_tour_can_scroll_and_keeps_its_navigation_visible() {
+fn compact_guides_keep_the_fullscreen_controls_visible() {
     let mut fixture = Fixture::new();
     fixture.key(KeyCode::Char('t'));
     let start = frame(&mut fixture.app, 44, 12).join("\n");
-    assert!(start.contains("Find your way"));
-    assert!(start.contains("[ Next ]"));
-    assert!(!start.contains("following pages"));
-    fixture.key(KeyCode::PageDown);
-    fixture.key(KeyCode::PageDown);
+    assert!(start.contains("Layout and navigation"));
+    assert!(start.contains("[ Open as pane · p ]"));
+    fixture.key(KeyCode::Enter);
+    frame(&mut fixture.app, 44, 12);
+    fixture.key(KeyCode::End);
     let end = frame(&mut fixture.app, 44, 12).join("\n");
-    assert!(end.contains("following pages"));
-    assert!(end.contains("[ Next ]"));
+    assert!(end.contains("Small terminals"));
+    assert!(end.contains("[ Open as pane · p ]"));
     assert!(end.contains("[ Close · Esc ]"));
+}
+
+#[test]
+fn four_hour_cleanup_clears_both_packet_caches() {
+    let mut fixture = Fixture::new();
+    fixture
+        .app
+        .packets
+        .remember(packet::test_packet(vec![0; 200]));
+    fixture
+        .app
+        .recording
+        .recent
+        .remember(packet::test_packet(vec![0; 200]));
+    fixture.app.next_packet_cleanup = Instant::now();
+    fixture.app.poll();
+    assert!(fixture.app.packets.packets.is_empty());
+    assert!(fixture.app.recording.recent.packets.is_empty());
+    assert!(fixture.app.next_packet_cleanup > Instant::now() + Duration::from_secs(3 * 60 * 60));
 }
 
 #[test]
@@ -1697,9 +1711,15 @@ fn export_choices_respect_scope_selection_and_narrow_keyboard_access() {
         2
     );
     fixture.key(KeyCode::Char('e'));
+    assert!(matches!(fixture.app.mode, Mode::Normal));
+    fixture.key(KeyCode::F(7));
+    fixture.key(KeyCode::F(4));
     assert!(frame(&mut fixture.app, 50, 16)
         .join("\n")
-        .contains("Export JSON"));
-    fixture.key(KeyCode::Tab);
-    assert!(matches!(fixture.app.mode, Mode::Export { choice: 1, .. }));
+        .contains("Traffic / Export"));
+    fixture.key(KeyCode::Down);
+    assert!(matches!(
+        fixture.app.mode,
+        Mode::TrafficExport { choice: 1, .. }
+    ));
 }

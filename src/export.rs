@@ -2,15 +2,57 @@ use serde::Serialize;
 use std::{
     env,
     fs::OpenOptions,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
 };
 
+pub(super) const TRAFFIC_OPTIONS: [(&str, &str, &str); 6] = [
+    (
+        "Filtered packets",
+        "Current filter, scope, and sort",
+        "packets.json",
+    ),
+    (
+        "Packet history archive",
+        "Entire recording as JSON Lines",
+        "packet-history.jsonl",
+    ),
+    (
+        "Global inventory",
+        "All namespaces and links",
+        "network-export.json",
+    ),
+    (
+        "Scoped inventory",
+        "Current scope and descendants",
+        "scope-export.json",
+    ),
+    (
+        "Selected object",
+        "Current component and activity",
+        "selection-export.json",
+    ),
+    (
+        "Counter activity",
+        "Scoped connections and counters",
+        "counter-export.json",
+    ),
+];
+
 /// Write a new JSON export. The TUI runs as root, so give the caller ownership
 /// when sudo supplied an invoking user. Never replace an existing file or symlink.
 pub(super) fn save(path: &Path, data: &impl Serialize) -> io::Result<()> {
-    let json = serde_json::to_vec_pretty(data)?;
+    write_new(path, |out| {
+        serde_json::to_writer_pretty(&mut *out, data)?;
+        out.write_all(b"\n")
+    })
+}
+
+pub(super) fn write_new(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
     let owner = env::var("SUDO_UID")
         .ok()
         .and_then(|uid| uid.parse::<libc::uid_t>().ok())
@@ -20,16 +62,17 @@ pub(super) fn save(path: &Path, data: &impl Serialize) -> io::Result<()> {
                 .and_then(|gid| gid.parse::<libc::gid_t>().ok()),
         );
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(&json)?;
-    file.write_all(b"\n")?;
+    let mut out = BufWriter::new(file);
+    write(&mut out)?;
+    out.flush()?;
     if let Some((uid, gid)) = owner.filter(|_| crate::privilege::is_root()) {
         // This descriptor still refers to the newly created file, even if the path changed.
-        if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } == -1 {
+        if unsafe { libc::fchown(out.get_ref().as_raw_fd(), uid, gid) } == -1 {
             return Err(io::Error::last_os_error());
         }
     }

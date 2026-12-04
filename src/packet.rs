@@ -14,8 +14,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-const MAX_RECORDS: usize = 10_000;
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+// Interactive capture and the recording view each get half of the packet cache.
+const CACHE_BYTES: usize = 512 * 1024 * 1024;
 const SNAPLEN: usize = 262_144;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +92,61 @@ pub(super) struct Metadata {
 impl Packet {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let endpoints = [
+            Some(&self.observed),
+            self.sending_endpoint.as_ref(),
+            self.receiving_endpoint.as_ref(),
+        ];
+        let endpoint_bytes: usize = endpoints
+            .into_iter()
+            .flatten()
+            .map(|end| end.namespace.capacity() + end.interface.capacity())
+            .sum();
+        let meta = &self.metadata;
+        let address_bytes: usize = [
+            &meta.source_mac,
+            &meta.destination_mac,
+            &meta.source_ip,
+            &meta.destination_ip,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::capacity)
+        .sum();
+        self.bytes.capacity()
+            + self.timestamp_utc.capacity()
+            + endpoint_bytes
+            + address_bytes
+            + meta.vlan_ids.capacity() * size_of::<u16>()
+            + meta.protocol.len()
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_packet(bytes: Vec<u8>) -> Packet {
+    Packet {
+        id: 0,
+        timestamp_utc: "2024-01-01T00:00:00.000000000Z".into(),
+        unix_seconds: 1_704_067_200,
+        nanoseconds: 0,
+        direction: Direction::In,
+        observed: Endpoint {
+            namespace: "lab".into(),
+            interface: "veth0".into(),
+        },
+        observed_ifindex: 2,
+        observed_process_namespace: false,
+        sending_endpoint: None,
+        receiving_endpoint: None,
+        veth_peer_inferred: false,
+        link_type: 1,
+        original_length: bytes.len() as u32,
+        captured_length: bytes.len(),
+        metadata: Metadata::default(),
+        bytes,
     }
 }
 
@@ -557,14 +612,29 @@ impl History {
     pub fn remember(&mut self, mut packet: Packet) {
         packet.id = self.next_id;
         self.next_id += 1;
-        self.bytes += packet.captured_length;
+        self.bytes += packet.heap_bytes();
         self.packets.push_back(packet);
-        while self.packets.len() > MAX_RECORDS || self.bytes > MAX_BYTES {
-            if let Some(old) = self.packets.pop_front() {
-                self.bytes -= old.captured_length;
+        let slots = size_of::<Packet>();
+        if self.bytes + self.packets.capacity() * slots > CACHE_BYTES {
+            // Free a little headroom to avoid shrinking or evicting on every incoming packet.
+            let target = CACHE_BYTES - CACHE_BYTES / 20;
+            while self.bytes + self.packets.len() * slots > target {
+                let Some(old) = self.packets.pop_front() else {
+                    break;
+                };
+                self.bytes -= old.heap_bytes();
                 self.evicted += 1;
             }
+            if self.bytes + self.packets.capacity() * slots > CACHE_BYTES {
+                self.packets.shrink_to((target - self.bytes) / slots);
+            }
         }
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.evicted += self.packets.len() as u64;
+        self.packets = VecDeque::new();
+        self.bytes = 0;
     }
 
     pub fn stop(&mut self) {

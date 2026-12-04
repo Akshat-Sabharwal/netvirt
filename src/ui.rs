@@ -1,5 +1,6 @@
 use super::{
-    action_ui, center, diagram, offset, theme, tour, workspace::View, App, CanvasFocus, Dock, Mode,
+    action_ui, center, diagram, guides, offset, theme, workspace::View, App, CanvasFocus, Dock,
+    Mode,
 };
 use crate::actions::Verb;
 use ratatui::{
@@ -21,12 +22,15 @@ pub(super) struct HitAreas {
     pub scope_mode: Rect,
     pub traffic_source: Rect,
     pub traffic_export: Rect,
+    pub export_choices: Vec<(Rect, usize)>,
+    pub export_run: Rect,
+    pub export_cancel: Rect,
     pub traffic_filter: Rect,
     pub traffic_selection: Rect,
     pub packets: crate::packet_ui::HitAreas,
     pub traffic_first: usize,
-    pub tour_button: Rect,
-    pub tour: tour::HitAreas,
+    pub guides_button: Rect,
+    pub guides: guides::HitAreas,
     operations: [Rect; Verb::ALL.len()],
     pub command: Rect,
     pub command_run: Rect,
@@ -74,6 +78,11 @@ impl HitAreas {
 pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let area = f.area();
     app.hit = HitAreas::default();
+    if matches!(app.mode, Mode::Guides) {
+        app.hit.guides = guides::render(f, area, &app.guides, true);
+        app.palette.recolor(f.buffer_mut());
+        return;
+    }
     let slots = operation_slots(area);
     let rows = slots.last().copied().map_or(0, Rect::bottom);
     let [bar, workspace, status, operations] = Layout::vertical([
@@ -121,7 +130,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let overlay = Rect::new(area.x, area.y, area.width, status.y.saturating_sub(area.y));
     let s = app.scope();
     match &app.mode {
-        Mode::Normal | Mode::Theme { .. } | Mode::MovePane { .. } => {}
+        Mode::Normal | Mode::Theme { .. } | Mode::MovePane { .. } | Mode::Guides => {}
         Mode::LayoutPicker { cursor } => layout_picker(f, app, overlay, *cursor),
         Mode::PaneScope {
             view,
@@ -131,7 +140,6 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Mode::PanePicker { pane, item, add } => pane_picker(f, app, overlay, *pane, *item, *add),
         Mode::NamespacePicker => namespace_picker(f, app, overlay),
         Mode::Shortcuts { scroll } => shortcuts(f, app, overlay, *scroll),
-        Mode::Tour(state) => app.hit.tour = tour::render(f, overlay, state),
         Mode::Actions(wizard) => {
             app.hit.wizard = action_ui::render(
                 f,
@@ -142,43 +150,8 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 !app.output.is_empty(),
             );
         }
-        Mode::Export { path, choice } => {
-            let rect = center(overlay, 68, 9);
-            f.render_widget(Clear, rect);
-            let body =
-                panel(" Export JSON ", true).padding(Padding::horizontal(dialog_inset(rect.width)));
-            let inner = body.inner(rect);
-            f.render_widget(body, rect);
-            let path_width = usize::from(inner.width.saturating_sub(7));
-            let tail: String = path
-                .chars()
-                .rev()
-                .take(path_width)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::raw(format!("File: {tail}▏")),
-                    Line::raw(format!(
-                        "Content: {}",
-                        [
-                            "Global inventory",
-                            "Current scope and descendants",
-                            "Selected object",
-                            "Scoped counter activity"
-                        ][*choice as usize]
-                    )),
-                    Line::raw("Tab: content   Ctrl-Space: path   Ctrl-U: clear   Enter: export"),
-                    Line::styled(
-                        "Creates a new file; existing files are never replaced.",
-                        theme::MUTED,
-                    ),
-                ])
-                .wrap(Wrap { trim: false }),
-                inner,
-            );
+        Mode::TrafficExport { path, choice } => {
+            traffic_export(f, app, overlay, path.clone(), *choice)
         }
         Mode::Command(cmd) => {
             let choices = app.command_candidates(cmd);
@@ -391,6 +364,7 @@ fn draw_workspace(
             View::Inspector => draw_inspector(f, app, body),
             View::Traffic => draw_traffic(f, app, body),
             View::Output => draw_output(f, app, body),
+            View::Guides => app.hit.guides = guides::render(f, body, &app.guides, false),
         }
         if controls + 2 <= bounds.width && bounds.height >= 2 {
             let mut x = bounds.right() - 1;
@@ -550,6 +524,92 @@ fn layout_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect, cursor: usiz
     }
 }
 
+fn traffic_export(
+    f: &mut ratatui::Frame,
+    app: &mut App,
+    overlay: Rect,
+    path: String,
+    choice: usize,
+) {
+    let options = crate::export::TRAFFIC_OPTIONS;
+    let traffic = app.hit.pane_frames[app.workspace.focused];
+    let workspace = app.hit.workspace;
+    let left = traffic.x.saturating_sub(workspace.x);
+    let right = workspace.right().saturating_sub(traffic.right());
+    let spare = if left >= right {
+        Rect::new(workspace.x, workspace.y, left, workspace.height)
+    } else {
+        Rect::new(traffic.right(), workspace.y, right, workspace.height)
+    };
+    let parent = if spare.width >= 56 && spare.height >= 13 {
+        spare
+    } else {
+        overlay
+    };
+    let rect = center(parent, 72, 13);
+    let border =
+        panel(" Traffic / Export ", true).padding(Padding::horizontal(dialog_inset(rect.width)));
+    let body = border.inner(rect);
+    f.render_widget(Clear, rect);
+    f.render_widget(border, rect);
+    if body.height < 3 {
+        return;
+    }
+    let [list, file, hint, buttons] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    let first = choice.saturating_sub(usize::from(list.height.saturating_sub(1)));
+    for (index, (label, description, _)) in options
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(usize::from(list.height))
+    {
+        let bounds = Rect::new(list.x, list.y + (index - first) as u16, list.width, 1);
+        let style = if choice == index {
+            theme::SELECTED
+        } else {
+            theme::HEADING
+        };
+        let mut spans = vec![Span::styled(
+            format!("{} {label}", if choice == index { "▸" } else { " " }),
+            style,
+        )];
+        if list.width >= 56 {
+            spans.push(Span::styled(format!("    {description}"), theme::MUTED));
+        }
+        f.render_widget(Line::from(spans), bounds);
+        app.hit.export_choices.push((bounds, index));
+    }
+    let tail: String = path
+        .chars()
+        .rev()
+        .take(usize::from(file.width.saturating_sub(7)))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    f.render_widget(
+        Line::from(vec![
+            Span::styled("File  ", theme::FOCUSED),
+            Span::raw(tail),
+            Span::styled("▏", theme::FOCUSED),
+        ]),
+        file,
+    );
+    f.render_widget(
+        Line::styled("↑↓ type · Tab completes path · Ctrl-U clears", theme::MUTED),
+        hint,
+    );
+    app.hit.export_run = action_ui::button(f, buttons, 0, "[ Save · Enter ]");
+    app.hit.export_cancel =
+        action_ui::button(f, buttons, app.hit.export_run.width + 2, "[ Cancel · Esc ]");
+}
+
 fn draw_traffic(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
@@ -565,9 +625,9 @@ fn draw_traffic(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     app.hit.pane_scopes[View::Traffic as usize] =
         toolbar_item(f, area, &mut x, label, theme::FOCUSED);
     let source = match (app.traffic_manual, area.width < 25) {
-        (true, true) => "Log ",
+        (true, true) => "Hist ",
         (false, true) => "Cap ",
-        (true, false) => "Journal ",
+        (true, false) => "History ",
         (false, false) => "Capture ",
     };
     app.hit.traffic_source = toolbar_item(f, area, &mut x, source, theme::HEADING);
@@ -587,17 +647,17 @@ fn draw_traffic(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         }
     }
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
-    let (browser, history, journal) = if app.traffic_manual {
+    let (browser, history, recording) = if app.traffic_manual {
         (&app.packet_browser, &app.packets, None)
     } else {
         (
-            &app.journal_browser,
-            &app.packet_journal.recent,
-            Some(&app.packet_journal),
+            &app.recording_browser,
+            &app.recording.recent,
+            Some(&app.recording),
         )
     };
     app.hit.packets =
-        crate::packet_ui::render(f, body, browser, history, journal, &app.snapshot.scopes);
+        crate::packet_ui::render(f, body, browser, history, recording, &app.snapshot.scopes);
 }
 
 fn scope_picker(
@@ -1022,7 +1082,7 @@ fn native_command(
     let entries = choices.len().min(5) as u16;
     let hint = match (&argv, entries) {
         (_, 1..) => Span::styled(
-            "↑ / ↓ select · Tab completes · Enter runs the command",
+            "↑ / ↓ select · Tab cycles · Enter runs the command",
             theme::MUTED,
         ),
         (Err(error), _) if !text.trim().is_empty() => {
@@ -1123,7 +1183,7 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     app.hit.namespace = toolbar_item(f, area, &mut x, &namespace, theme::HEADING);
     app.hit.config = toolbar_item(f, area, &mut x, " Config ", Style::default());
     app.hit.shortcuts = toolbar_item(f, area, &mut x, " Keys ▾ ", Style::default());
-    app.hit.tour_button = toolbar_item(f, area, &mut x, " Tour ", Style::default());
+    app.hit.guides_button = toolbar_item(f, area, &mut x, " Guides ", Style::default());
     app.hit.command = toolbar_item(
         f,
         area,
@@ -1291,49 +1351,86 @@ fn namespace_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 }
 
 fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
-    let sections: &[&[(&str, &str)]] = &[
-        &[
-            ("f", "Focus namespace or group"),
-            ("Backspace", "Return to all namespaces"),
-            ("Arrows, PgUp/Dn", "Pan, navigate, or scroll"),
-            ("Drag, Ctrl-wheel", "Pan or zoom at the pointer"),
-            ("−, +, 0", "Zoom out, zoom in, or fit"),
-            ("[, ], Home", "Select or locate a topology object"),
-        ],
-        &[
-            ("n, t", "Pick a namespace or open the tour"),
-            ("Enter", "Focus a frame, follow a peer, or open a branch"),
-            ("Tab / Shift+Tab", "Focus next or previous pane"),
-            ("p, P, X", "Change view, add pane, or close pane"),
-            ("L, Z", "Choose layout or maximize a pane"),
-            ("Alt + arrows", "Move the nearest divider"),
-            (
-                "Drag pane title",
-                "Drop on a title or inside to swap, edge to dock",
-            ),
-            ("Shift + drag", "Swap at any position on the target pane"),
-            ("M", "Move focused pane with the keyboard"),
-            ("Tab, arrows", "In Move, choose a pane or docking edge"),
-            (
-                "Space, Enter, Esc",
-                "In Move, choose swap, apply, or cancel",
-            ),
-            ("1, 2, 3, 4", "Namespace, routes, rules, output"),
-        ],
-        &[
-            ("c a s w d i", "Open an operation"),
-            (":", "Open the native command bar"),
-            ("j, r", "Toggle JSON or refresh now"),
-            ("e", "Export JSON"),
-            ("F6, F7", "Traffic pane: capture or journal"),
-            ("g", "Pick scope for the focused pane"),
-            ("v", "Traffic: follow selection or show entire scope"),
-            ("/, F5", "Traffic: guided and advanced filters"),
-            ("C", "Config / Theme"),
-            ("Esc, q, Ctrl-C", "Close menu or exit"),
-        ],
+    let sections: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Topology",
+            &[
+                ("f", "Focus namespace or group"),
+                ("Backspace", "Return to all namespaces"),
+                ("Drag, Ctrl-wheel", "Pan or zoom at the pointer"),
+                ("−, +, 0", "Zoom out, zoom in, or fit"),
+                ("[, ], Home", "Select or locate a topology object"),
+            ],
+        ),
+        (
+            "Workspace",
+            &[
+                ("n, g", "Set shared scope or open the pane’s scope picker"),
+                ("Space", "In a scope picker, toggle This pane only"),
+                ("Tab / Shift+Tab", "Focus next or previous pane"),
+                ("p, P, X", "Change view, add pane, or close pane"),
+                ("L, Z", "Choose layout or maximize a pane"),
+                ("Alt + arrows", "Move the nearest divider"),
+                (
+                    "Drag pane title",
+                    "Drop on a title to swap or near an edge to dock",
+                ),
+                ("Shift + drag", "Swap anywhere on the target pane"),
+                ("M", "Move focused pane with the keyboard"),
+                ("Tab, arrows", "In Move, choose a pane or docking edge"),
+                (
+                    "Space, Enter, Esc",
+                    "In Move, choose swap, apply, or cancel",
+                ),
+                ("1, 2, 3, 4", "Namespace, routes, rules, command output"),
+                ("j, r", "Toggle Inspector JSON or refresh inventory"),
+            ],
+        ),
+        (
+            "Actions and commands",
+            &[
+                ("c a s w d i", "Open a guided operation"),
+                (":", "Open the native command bar"),
+                ("Tab", "Cycle autocomplete suggestions"),
+                ("↑ / ↓", "Move between guided form fields"),
+                ("Ctrl-U", "Clear the current field"),
+                ("Enter, Esc", "Run the previewed command or go back"),
+            ],
+        ),
+        (
+            "Traffic",
+            &[
+                ("F6, F7", "Manual capture or automatic packet history"),
+                ("F2, F3", "Start/pause capture or change sort order"),
+                ("g, v", "Choose traffic scope or toggle selection"),
+                ("/, F5", "Guided and advanced filters"),
+                ("Ctrl-X", "Clear the guided filter form"),
+                (
+                    "Enter, Tab",
+                    "Open packet details, switch Summary and Bytes",
+                ),
+                (
+                    "↑↓, PgUp/PgDn",
+                    "Scroll details or page through packet bytes",
+                ),
+                ("F4, e", "Export or archive from Traffic"),
+            ],
+        ),
+        (
+            "Guides and configuration",
+            &[
+                ("F1, t", "Open full-screen Guides"),
+                ("p", "From full-screen Guides, open a Guides pane"),
+                ("?, C", "Open shortcuts or theme settings"),
+                ("Esc, q, Ctrl-C", "Close menu or exit"),
+            ],
+        ),
     ];
-    let count = sections.iter().map(|section| section.len()).sum::<usize>() + sections.len() - 1;
+    let count = sections
+        .iter()
+        .map(|(_, keys)| keys.len() + 2)
+        .sum::<usize>()
+        - 1;
     let rect = dropdown(area, app.hit.shortcuts, 69, count as u16 + 4);
     let padding = Padding::new(
         dialog_inset(rect.width),
@@ -1345,10 +1442,11 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
     let body = border.inner(rect);
     let key_width = (body.width / 3).clamp(12, 17) as usize;
     let mut lines = Vec::with_capacity(count);
-    for (index, section) in sections.iter().enumerate() {
+    for (index, (title, section)) in sections.iter().enumerate() {
         if index > 0 {
             lines.push(Line::default());
         }
+        lines.push(Line::styled(*title, theme::HEADING));
         lines.extend(section.iter().map(|(keys, meaning)| {
             Line::from(vec![
                 Span::styled(format!("{keys:<key_width$}"), theme::FOCUSED),

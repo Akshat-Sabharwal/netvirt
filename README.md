@@ -17,7 +17,7 @@ Root privileges are required at startup. Passing `--sudo` to the binary invokes 
 
 ## Controls
 
-Open the **Namespace** picker with `n` or click it in the top bar. **Tour** (`t`) walks through building and testing a two-namespace lab. **Keys** (`?`) lists shortcuts.
+Open the **Namespace** picker with `n` or click it in the top bar. **Guides** (`F1`) is a full-screen reference for the workspace, panes, actions, and common workflows. Press `p` in Guides to keep it open as a pane. **Keys** (`?`) lists shortcuts by section.
 
 **Topology** places interface nodes inside namespace frames. The line legend distinguishes veth pairs, bridge ports, VLAN parents, and other master attachments. Click a namespace, interface, or connection to open its details in **Inspector**. Press `2` for routes, `3` for rules, or browse them in **Network Explorer**.
 
@@ -33,9 +33,9 @@ Use **Create → Namespace → Create namespace group** to create an empty direc
 
 Click a route marked `↗` in Inspector to open its details and reveal it in Network Explorer. Topology highlights the route's output interfaces and their connections. Moving dots on connections indicate activity inferred from sampled interface counters. Veth activity uses both endpoints, and bridge or VLAN activity uses the attached port or VLAN device.
 
-The Traffic pane shows individual packets from the scope journal or an interface capture.
+The Traffic pane shows packets from automatic history or a manual interface capture.
 
-Press `e` to save inventory or counter activity as JSON. The default path is `network-export.json`. Edit it (or press `Ctrl-U` to clear it), press `Tab` to choose global inventory, the current topology scope, the selected object, or scoped counter activity, and press `Enter` to write. Scoped exports include the selected namespace or group and descendants. In All namespaces view they use the active namespace. Counter activity includes connections with at least one endpoint in scope. Files are created with restricted permissions and existing paths are never overwritten.
+Open **Export** or press `F4` in Traffic to save inventory, counter activity, or packets. Choose the export type with the arrow keys, edit the path, and press `Enter`. `Tab` completes the path and `Ctrl-U` clears it. Scoped inventory includes descendants. Counter activity includes connections with at least one endpoint in scope. Exports create new files with restricted permissions.
 
 **Network Explorer** is the expandable list of interfaces, routes, and policy rules for the active namespace. Use `←` and `→` to collapse or expand a section and `Enter` to follow a peer or route to its interface. Press `j` to toggle raw JSON in Inspector. Interface state is green for `UP`, red for `DOWN`, and neutral when undetermined. IP addresses and prefixes are cyan, gateways (`via`) are magenta, and interface fields such as `dev` are blue.
 
@@ -49,7 +49,7 @@ When the terminal shrinks, a temporary compact layout takes over. On very small 
 
 Namespace registry changes and kernel notifications for links, addresses, routes, and rules trigger a background inventory refresh. A roughly one-second poll covers changes without a notification. `r` requests a refresh. `q` or `Ctrl-C` quits.
 
-Use the bottom operation tiles or their shortcuts. Each tile shows its icon, shortcut, and a short description. **Create** `c`, **Add** `a`, **Set** `s`, **Connect** `w`, **Remove** `d`, and **Inspect** `i` open the resource picker directly. Choose a resource and an action. Edit values inline in **Options**. `Tab` completes a partial value or moves on. `Ctrl-Space` cycles available values, and `↑` / `↓` always moves between fields. Click a choice or cycle it with `←` / `→`. Type into text fields and use `Ctrl-U` to clear them. The preview below the modal updates with each edit. Press `Enter` or click **Run** to submit. `Esc` goes back.
+Use the bottom operation tiles or their shortcuts. Each tile shows its icon, shortcut, and a short description. **Create** `c`, **Add** `a`, **Set** `s`, **Connect** `w`, **Remove** `d`, and **Inspect** `i` open the resource picker directly. Choose a resource and an action. Edit values inline in **Options**. `Tab` cycles completion suggestions. Use `↑` and `↓` to move between fields. Click a choice or cycle it with `←` / `→`. Type into text fields and use `Ctrl-U` to clear them. The preview below the modal updates with each edit. Press `Enter` or click **Run** to submit. `Esc` goes back.
 
 Submitting a guided action or native command returns to the workspace and briefly shows its completion status. Press `4` or choose **Command output** in the pane picker to view the last result alongside Inspector.
 
@@ -61,17 +61,13 @@ Use **Create** for namespaces, bridges, veth pairs, dummy links, and VLAN interf
 
 ## Packet capture and history
 
-**Traffic** (`F7`) opens the packet journal beside the network views. Recording covers the shared scope, including descendants, and includes any independent Traffic scope. The list follows a selected interface or connection inside the pane's scope. Press `v` to switch between the selected component and the whole scope, or click empty canvas space to clear the selection.
+**Traffic** (`F7`) opens packet history. Live recording is on by default. It covers the shared scope and any independent Traffic scope. The list follows the selected component within scope. Press `v` for the whole scope, or click empty canvas space to clear the selection.
 
-- The append-only journal is stored at `/var/lib/vis-virt-net/packet-journal.jsonl`. It survives app restarts. It pauses at 64 MiB and preserves the existing file. To resume after it fills, move or archive the file, then reopen the app or press `F2` in the journal.
-- Use `/`, `F3`, and `F4` in the journal to filter, sort, and export. The browser keeps a recent window of matching records, while export checks the full saved journal for that scope, including past entries from descendants that have since disappeared.
-- `F2` in the journal pauses or resumes recording. Start with `--no-journal` to keep it paused at launch. Scope capture uses [tcpdump's Linux cooked v2 format](https://github.com/the-tcpdump-group/tcpdump-htdocs/blob/master/linktypes/LINKTYPE_LINUX_SLL2.html). One packet can produce separate records at multiple interfaces.
-
-Select an interface or connection, then switch Traffic to **Capture** with `F6` or the pane’s Capture button. Press `F2` to start or stop capture on that interface. Closing the browser leaves an active capture running. The app retains up to 10,000 packets or 16 MiB of captured frame data in memory for the session and shows how many records it skipped or evicted.
-
-- Use `↑` and `↓` to select records and `Enter` for details. The detail view includes decoded headers and captured bytes. Use `↑` and `↓` to page through the bytes and `Tab` to toggle the headers.
-- Press `/` or click **Filter** to open the filter form. Use the arrows to move through fields, `Tab` to complete a value, `Ctrl-X` to clear the form, and `Enter` to apply. Sender and receiver match endpoints, IPs, MAC addresses, and ports. The time fields use UTC and accept dates or ISO timestamps. The lower time bound is inclusive and the upper bound is exclusive. `F5` opens the advanced editor for expressions such as `type=TCP from=lab.blue/eth0`.
-- Use `F3` to cycle through newest, oldest, sender, receiver, and protocol. Click **Export** in Traffic or press `F4` to save the filtered and sorted records as JSON. Edit the destination, use `Tab` to complete the path, and press `Enter`. Each record includes UTC time, capture point, direction, lengths, decoded metadata where available, and the captured frame as `frame_hex`.
+- Packet history is append-only and stored in `/var/lib/vis-virt-net/packet-history.jsonl`. Existing installations continue using their recorded file. The recording has no application file-size limit. Press `F2` to pause or resume it, or start with `--no-recording`.
+- Manual capture (`F6`) records both directions of a selected interface. Use `F2` to start or stop it. The two in-memory packet caches together are capped at about 1 GiB. They clear every four hours and at exit. Recorded history and exports stay on disk.
+- Press `/` for guided filters or `F5` for filter expressions. Use the arrows to change fields, `Tab` to cycle suggestions, `Ctrl-X` to clear the guided form, and `Enter` to apply. Sender and receiver match endpoints, IPs, MAC addresses, and ports. Time fields use UTC and accept dates or ISO timestamps. The lower time bound is inclusive and the upper bound is exclusive. `F3` changes the sort.
+- Press `Enter` on a packet to open its summary. `Tab` switches to the hex view, which fills the pane and includes ASCII in wider panes. Arrows or Page Up/Down page through bytes. `Esc` returns to the list.
+- Press `F4` in Traffic for export. **Filtered packets** uses the active scope, selection, filter, and sort, including on-disk history. **Packet history archive** copies the full recording as JSON Lines without changing the active file. Each packet record includes its UTC time, capture point, direction, lengths, decoded metadata where available, and captured bytes as `frame_hex`.
 
 Packets are observations at one Linux capture point. For veth pairs, the opposite endpoint is labeled from the known topology. Kernel drops, capture queue drops, and history eviction can leave gaps. Captured frame bytes can contain sensitive data.
 

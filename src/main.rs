@@ -4,17 +4,17 @@ mod completion;
 mod diagram;
 mod explorer;
 mod export;
+mod guides;
 mod inspector;
 mod model;
 mod namespaces;
 mod packet;
-mod packet_journal;
 mod packet_ui;
 mod privilege;
+mod recording;
 mod routing;
 mod system;
 mod theme;
-mod tour;
 mod traffic;
 mod ui;
 mod watch;
@@ -44,6 +44,8 @@ use std::{
 use system::NamespaceChange;
 use watch::NetworkWatch;
 use workspace::{Axis, Dock, Preset, View, Workspace};
+
+const PACKET_CACHE_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 
 enum Done {
     Snapshot(Snapshot),
@@ -139,12 +141,12 @@ enum Mode {
     Shortcuts {
         scroll: usize,
     },
-    Tour(tour::Tour),
+    Guides,
     Actions(Wizard),
     Command(String),
-    Export {
+    TrafficExport {
         path: String,
-        choice: u8,
+        choice: usize,
     },
 }
 
@@ -203,6 +205,7 @@ struct App {
     scroll: u16,
     raw: bool,
     workspace: Workspace,
+    guides: guides::Guide,
     diagram: diagram::Diagram,
     folders: namespaces::Folders,
     canvas_focus: CanvasFocus,
@@ -212,8 +215,10 @@ struct App {
     traffic: traffic::Traffic,
     packets: packet::History,
     packet_browser: packet_ui::Browser,
-    packet_journal: packet_journal::Journal,
-    journal_browser: packet_ui::Browser,
+    recording: recording::Recording,
+    recording_browser: packet_ui::Browser,
+    next_packet_cleanup: Instant,
+    export_result: Option<Receiver<(String, io::Result<()>)>>,
     traffic_manual: bool,
     traffic_scope: Option<CanvasFocus>,
     traffic_follow_selection: bool,
@@ -285,6 +290,7 @@ impl App {
             scroll: 0,
             raw: false,
             workspace: Workspace::default(),
+            guides: guides::Guide::default(),
             diagram,
             folders,
             canvas_focus: CanvasFocus::default(),
@@ -294,8 +300,10 @@ impl App {
             traffic: traffic::Traffic::default(),
             packets: packet::History::default(),
             packet_browser: packet_ui::Browser::default(),
-            packet_journal: packet_journal::Journal::default(),
-            journal_browser: packet_ui::Browser::journal(),
+            recording: recording::Recording::default(),
+            recording_browser: packet_ui::Browser::default(),
+            next_packet_cleanup: Instant::now() + PACKET_CACHE_INTERVAL,
+            export_result: None,
             traffic_manual: false,
             traffic_scope: None,
             traffic_follow_selection: true,
@@ -401,6 +409,23 @@ impl App {
     }
 
     fn poll(&mut self) {
+        if Instant::now() >= self.next_packet_cleanup {
+            self.clear_packet_caches();
+            self.next_packet_cleanup = Instant::now() + PACKET_CACHE_INTERVAL;
+        }
+        if let Some(result) = self.export_result.as_ref().map(Receiver::try_recv) {
+            match result {
+                Ok((path, result)) => {
+                    self.export_result = None;
+                    self.report_export(&path, result);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.export_result = None;
+                    self.toast("Export worker stopped");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         self.packets.poll();
         if self
             .toast
@@ -462,10 +487,10 @@ impl App {
             }
         }
         if self.workspace.views.contains(&View::Traffic) && !self.traffic_manual {
-            self.refresh_journal_view(false);
+            self.refresh_recording_view(false);
         }
-        if self.packet_journal.enabled() {
-            self.packet_journal.poll(
+        if self.recording.enabled() {
+            self.recording.poll(
                 &self.snapshot,
                 &self.canvas_focus,
                 self.traffic_scope.as_ref(),
@@ -475,6 +500,11 @@ impl App {
             self.network_changed = false;
             self.refresh(false);
         }
+    }
+
+    fn clear_packet_caches(&mut self) {
+        self.packets.clear_cache();
+        self.recording.recent.clear_cache();
     }
 
     fn update_snapshot(&mut self, snapshot: Snapshot) {
@@ -793,7 +823,7 @@ impl App {
                 let index = step(self.explorer_index(), delta, self.explorer.len());
                 self.select_node(self.explorer[index].node.clone());
             }
-            View::Explorer | View::Traffic => {}
+            View::Explorer | View::Traffic | View::Guides => {}
         }
     }
 
@@ -905,7 +935,7 @@ impl App {
             View::Traffic => self.traffic_scope.as_ref(),
             View::Explorer => self.explorer_override.as_ref(),
             View::Inspector => self.inspector_override.as_ref(),
-            View::Output => None,
+            View::Output | View::Guides => None,
         }
     }
 
@@ -1327,12 +1357,17 @@ impl App {
                 self.toggle_traffic_selection();
                 return false;
             }
+            if !browser.editing() && matches!(k.code, KeyCode::F(4) | KeyCode::Char('e')) {
+                self.open_traffic_export();
+                return false;
+            }
             if browser.editing()
                 || (k.code == KeyCode::Tab && browser.showing_detail())
                 || (!divider_key
                     && matches!(
                         k.code,
-                        KeyCode::F(2..=5)
+                        KeyCode::F(2..=3)
+                            | KeyCode::F(5)
                             | KeyCode::Char('/')
                             | KeyCode::Enter
                             | KeyCode::Esc
@@ -1347,6 +1382,12 @@ impl App {
                 self.traffic_key(k);
                 return false;
             }
+        }
+        if matches!(self.mode, Mode::Normal)
+            && self.workspace.focused_view() == View::Guides
+            && self.guides.key(k.code, &self.hit.guides)
+        {
+            return false;
         }
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         if !matches!(
@@ -1375,7 +1416,9 @@ impl App {
                 KeyCode::Char('q') => return true,
                 KeyCode::Char('r') => self.refresh(true),
                 KeyCode::Char('n') => self.open_picker(),
-                KeyCode::Char('g') if self.workspace.focused_view() != View::Output => {
+                KeyCode::Char('g')
+                    if !matches!(self.workspace.focused_view(), View::Output | View::Guides) =>
+                {
                     self.open_pane_scope(self.workspace.focused_view())
                 }
                 KeyCode::Char('p') => self.open_pane_picker(self.workspace.focused),
@@ -1398,20 +1441,14 @@ impl App {
                     }
                 }
                 KeyCode::Char('?') => self.mode = Mode::Shortcuts { scroll: 0 },
-                KeyCode::Char('t') if k.kind == KeyEventKind::Press => {
-                    self.mode = Mode::Tour(tour::Tour::default())
+                KeyCode::F(1) | KeyCode::Char('t') if k.kind == KeyEventKind::Press => {
+                    self.mode = Mode::Guides
                 }
                 KeyCode::Char('j') => {
                     self.raw = !self.raw;
                     self.scroll = 0;
                 }
                 KeyCode::Char(':') => self.open_command(),
-                KeyCode::Char('e') => {
-                    self.mode = Mode::Export {
-                        path: "network-export.json".into(),
-                        choice: 0,
-                    }
-                }
                 KeyCode::Tab | KeyCode::BackTab => {
                     self.workspace.focus_next(k.code == KeyCode::BackTab)
                 }
@@ -1605,17 +1642,24 @@ impl App {
                 }
                 self.mode = Mode::Theme { role, channel };
             }
-            Mode::Export {
+            Mode::TrafficExport {
                 mut path,
                 mut choice,
             } => {
                 match k.code {
                     KeyCode::Esc => return false,
-                    KeyCode::Tab => choice = (choice + 1) % 4,
-                    KeyCode::Char(' ') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        self.completion.apply(&mut path, completion::paths);
+                    KeyCode::Up | KeyCode::Down => {
+                        let next = step(
+                            choice,
+                            if k.code == KeyCode::Up { -1 } else { 1 },
+                            export::TRAFFIC_OPTIONS.len(),
+                        );
+                        if next != choice {
+                            choice = next;
+                            path = export::TRAFFIC_OPTIONS[choice].2.into();
+                        }
                     }
-                    KeyCode::Null => {
+                    KeyCode::Tab | KeyCode::Null => {
                         self.completion.apply(&mut path, completion::paths);
                     }
                     KeyCode::Backspace => {
@@ -1625,14 +1669,7 @@ impl App {
                         path.clear()
                     }
                     KeyCode::Enter if k.kind == KeyEventKind::Press => {
-                        let data = export::document(self, choice);
-                        match export::save(std::path::Path::new(&path), &data) {
-                            Ok(()) => self.toast(format!("Exported to {path}")),
-                            Err(error) => {
-                                self.toast(format!("Export failed: {error}"));
-                                self.mode = Mode::Export { path, choice };
-                            }
-                        }
+                        self.start_traffic_export(&path, choice);
                         return false;
                     }
                     KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1640,7 +1677,7 @@ impl App {
                     }
                     _ => {}
                 }
-                self.mode = Mode::Export { path, choice };
+                self.mode = Mode::TrafficExport { path, choice };
             }
             Mode::MovePane {
                 mut target,
@@ -1720,32 +1757,14 @@ impl App {
                     scroll: self.scroll_shortcuts(scroll, delta),
                 };
             }
-            Mode::Tour(mut tour) => {
-                let keep = match k.code {
-                    KeyCode::Esc => false,
-                    KeyCode::Left | KeyCode::Backspace => {
-                        tour.back();
-                        true
-                    }
-                    KeyCode::Right | KeyCode::Enter if k.kind == KeyEventKind::Press => {
-                        tour.advance()
-                    }
-                    KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
-                        let delta = match k.code {
-                            KeyCode::Up => -1,
-                            KeyCode::Down => 1,
-                            KeyCode::PageUp => -8,
-                            _ => 8,
-                        };
-                        tour.scroll(delta, self.hit.tour.max_scroll);
-                        true
-                    }
-                    _ => true,
-                };
-                if keep {
-                    self.mode = Mode::Tour(tour);
+            Mode::Guides => match k.code {
+                KeyCode::Esc | KeyCode::F(1) => {}
+                KeyCode::Char('p') => self.workspace.focused = self.workspace.show_guides(),
+                _ => {
+                    self.guides.key(k.code, &self.hit.guides);
+                    self.mode = Mode::Guides;
                 }
-            }
+            },
             Mode::Actions(mut wizard) => {
                 let next = wizard.key(
                     k,
@@ -1901,22 +1920,22 @@ impl App {
         &self.snapshot.scopes[self.pane_namespace(self.workspace.focused_view())]
     }
 
-    fn journal_scope(&self) -> CanvasFocus {
+    fn recording_scope(&self) -> CanvasFocus {
         self.pane_scope(View::Traffic).clone()
     }
 
-    fn refresh_journal_view(&mut self, force: bool) {
-        let scope = self.journal_scope();
+    fn refresh_recording_view(&mut self, force: bool) {
+        let scope = self.recording_scope();
         let component = self.traffic_component();
-        if !self.demo && (force || !self.packet_journal.view_matches(&scope, component.as_ref())) {
-            let filter = self.journal_browser.journal_filter();
-            self.packet_journal
+        if !self.demo && (force || !self.recording.view_matches(&scope, component.as_ref())) {
+            let filter = self.recording_browser.recording_filter();
+            self.recording
                 .open_view(scope, component, filter, &self.snapshot);
         }
     }
 
-    fn traffic_component(&self) -> Option<packet_journal::Component> {
-        use packet_journal::Component;
+    fn traffic_component(&self) -> Option<recording::Component> {
+        use recording::Component;
         if self.canvas_deselected || !self.traffic_selection || !self.traffic_follow_selection {
             return None;
         }
@@ -1990,7 +2009,7 @@ impl App {
         self.workspace.show_traffic();
         self.traffic_manual = manual;
         if !manual {
-            self.refresh_journal_view(false);
+            self.refresh_recording_view(false);
         }
     }
 
@@ -1998,33 +2017,106 @@ impl App {
         if self.traffic_manual {
             &self.packet_browser
         } else {
-            &self.journal_browser
+            &self.recording_browser
         }
     }
 
     fn traffic_key(&mut self, key: event::KeyEvent) {
         let request = if self.traffic_manual {
-            self.packet_browser
-                .key(key, &self.packets, None, &self.snapshot.scopes)
+            self.packet_browser.key(
+                key,
+                &self.packets,
+                None,
+                &self.snapshot.scopes,
+                &self.hit.packets,
+            )
         } else {
-            let journal = &self.packet_journal;
-            self.journal_browser
-                .key(key, &journal.recent, Some(journal), &self.snapshot.scopes)
+            let recording = &self.recording;
+            self.recording_browser.key(
+                key,
+                &recording.recent,
+                Some(recording),
+                &self.snapshot.scopes,
+                &self.hit.packets,
+            )
         };
         match request {
             packet_ui::Request::Stay => {}
             packet_ui::Request::Close => self.workspace.focus_next(true),
-            packet_ui::Request::Saved(path) => self.toast(format!("Exported to {path}")),
-            packet_ui::Request::RefreshJournal => self.refresh_journal_view(true),
+            packet_ui::Request::RefreshRecording => self.refresh_recording_view(true),
             packet_ui::Request::Toggle if self.traffic_manual => self.toggle_packet_capture(),
             packet_ui::Request::Toggle if self.demo => {
-                self.journal_browser.message =
+                self.recording_browser.message =
                     "Packet recording is unavailable in demo mode".into();
             }
-            packet_ui::Request::Toggle if self.packet_journal.enabled() => {
-                self.packet_journal.pause(&self.snapshot)
+            packet_ui::Request::Toggle if self.recording.enabled() => {
+                self.recording.pause(&self.snapshot)
             }
-            packet_ui::Request::Toggle => self.packet_journal.enable(),
+            packet_ui::Request::Toggle => self.recording.enable(),
+        }
+    }
+
+    fn open_traffic_export(&mut self) {
+        if self.export_result.is_some() {
+            self.toast("An export is already writing");
+            return;
+        }
+        self.completion.reset();
+        self.mode = Mode::TrafficExport {
+            path: export::TRAFFIC_OPTIONS[0].2.into(),
+            choice: 0,
+        };
+    }
+
+    fn start_traffic_export(&mut self, path: &str, choice: usize) {
+        use std::path::Path;
+        let result = match choice {
+            0 if self.traffic_manual => self
+                .packet_browser
+                .save_capture(Path::new(path), &self.packets),
+            0 => {
+                self.refresh_recording_view(false);
+                match self.recording_browser.prepare_export(&self.recording) {
+                    Ok(job) => return self.background_export(path, move |path| job.save(path)),
+                    Err(error) => Err(error),
+                }
+            }
+            1 => match self.recording.export_source() {
+                Ok(source) => {
+                    return self.background_export(path, move |path| {
+                        export::write_new(path, |out| source.archive(out))
+                    })
+                }
+                Err(error) => Err(error),
+            },
+            _ => {
+                let data = export::document(self, (choice - 2) as u8);
+                self.report_export(path, export::save(Path::new(path), &data));
+                return;
+            }
+        };
+        self.report_export(path, result);
+    }
+
+    fn background_export(
+        &mut self,
+        path: &str,
+        job: impl FnOnce(&std::path::Path) -> io::Result<()> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let path = path.to_owned();
+        thread::spawn(move || {
+            let result = job(std::path::Path::new(&path));
+            let _ = tx.send((path, result));
+        });
+        self.export_result = Some(rx);
+        self.toast("Writing export…");
+    }
+
+    fn report_export(&mut self, path: &str, result: io::Result<()>) {
+        match result {
+            Ok(()) => self.toast(format!("Exported to {path}")),
+            Err(error) => self.toast(format!("Export failed: {error}")),
         }
     }
 
@@ -2075,7 +2167,7 @@ impl App {
 
     fn toggle_traffic_selection(&mut self) {
         self.traffic_follow_selection = !self.traffic_follow_selection;
-        self.refresh_journal_view(false);
+        self.refresh_recording_view(false);
     }
 
     fn open_pane_scope(&mut self, view: View) {
@@ -2111,7 +2203,7 @@ impl App {
             View::Traffic => &mut self.traffic_scope,
             View::Explorer => &mut self.explorer_override,
             View::Inspector => &mut self.inspector_override,
-            View::Output => return,
+            View::Output | View::Guides => return,
         };
         if local || focus.is_none() {
             *override_scope = focus;
@@ -2123,7 +2215,7 @@ impl App {
         if view == View::Traffic {
             self.traffic_manual = false;
         }
-        self.refresh_journal_view(false);
+        self.refresh_recording_view(false);
     }
 
     fn selected_packet_source(&self) -> Option<packet::Source> {
@@ -2185,11 +2277,12 @@ impl App {
     fn paste(&mut self, text: &str) {
         let input = match &mut self.mode {
             Mode::Command(command) => command,
+            Mode::TrafficExport { path, .. } => path,
             Mode::Normal if self.workspace.focused_view() == View::Traffic => {
                 let browser = if self.traffic_manual {
                     &mut self.packet_browser
                 } else {
-                    &mut self.journal_browser
+                    &mut self.recording_browser
                 };
                 let Some(input) = browser.input() else { return };
                 input
@@ -2296,8 +2389,8 @@ impl App {
                     self.open_pane_scope(view);
                 } else if down && self.hit.shortcuts.contains(point) {
                     self.mode = Mode::Shortcuts { scroll: 0 };
-                } else if down && self.hit.tour_button.contains(point) {
-                    self.mode = Mode::Tour(tour::Tour::default());
+                } else if down && self.hit.guides_button.contains(point) {
+                    self.mode = Mode::Guides;
                 } else if down && self.hit.command.contains(point) {
                     self.open_command();
                 } else if let Some(pane) = self
@@ -2321,7 +2414,7 @@ impl App {
                     self.traffic_key(event::KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
                 } else if down && self.hit.traffic_export.contains(point) {
                     self.focus_traffic();
-                    self.traffic_key(event::KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+                    self.open_traffic_export();
                 } else if down && self.hit.traffic_selection.contains(point) {
                     self.focus_traffic();
                     self.toggle_traffic_selection();
@@ -2475,12 +2568,12 @@ impl App {
                     };
                 }
             }
-            Mode::Tour(mut tour) => {
-                if wheel != 0 {
-                    tour.scroll(wheel, self.hit.tour.max_scroll);
-                }
-                if !down || tour.click(point, &self.hit.tour) {
-                    self.mode = Mode::Tour(tour);
+            Mode::Guides => {
+                if down && self.hit.guides.open_pane.contains(point) {
+                    self.workspace.focused = self.workspace.show_guides();
+                } else if !down || !self.hit.guides.close.contains(point) {
+                    self.guides.mouse(point, down, wheel, &self.hit.guides);
+                    self.mode = Mode::Guides;
                 }
             }
             Mode::Actions(mut wizard) => {
@@ -2493,8 +2586,22 @@ impl App {
                 );
                 self.advance_wizard(wizard, next);
             }
-            Mode::Export { path, choice } => {
-                self.mode = Mode::Export { path, choice };
+            Mode::TrafficExport { path, choice } => {
+                if let Some((_, option)) = self
+                    .hit
+                    .export_choices
+                    .iter()
+                    .find(|(bounds, _)| down && bounds.contains(point))
+                {
+                    self.mode = Mode::TrafficExport {
+                        path: export::TRAFFIC_OPTIONS[*option].2.into(),
+                        choice: *option,
+                    };
+                } else if down && self.hit.export_run.contains(point) {
+                    self.start_traffic_export(&path, choice);
+                } else if !down || !self.hit.export_cancel.contains(point) {
+                    self.mode = Mode::TrafficExport { path, choice };
+                }
             }
             Mode::Command(text) => {
                 if down && self.hit.command_run.contains(point) {
@@ -2636,12 +2743,13 @@ impl App {
                     }
                 }
             }
+            View::Guides => self.guides.mouse(point, down, wheel, &self.hit.guides),
             View::Traffic => {
                 if down {
                     let browser = if self.traffic_manual {
                         &mut self.packet_browser
                     } else {
-                        &mut self.journal_browser
+                        &mut self.recording_browser
                     };
                     browser.click(point, &self.hit.packets);
                 } else if wheel != 0 {
@@ -2699,19 +2807,19 @@ fn main() -> io::Result<()> {
     let mut demo = false;
     let mut snapshot = false;
     let mut sudo = false;
-    let mut no_journal = false;
+    let mut no_recording = false;
     let mut initial_scope = None;
     let mut arguments = env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--help" | "-h" => {
-                println!("vis-virt-net [--sudo] [--namespace NAME] [--demo] [--snapshot] [--no-journal]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n  --no-journal      start with automatic packet logging paused\n\nRoot privileges are required.");
+                println!("vis-virt-net [--sudo] [--namespace NAME] [--demo] [--snapshot] [--no-recording]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n  --no-recording      start with automatic packet logging paused\n\nRoot privileges are required.");
                 return Ok(());
             }
             "--demo" => demo = true,
             "--snapshot" => snapshot = true,
             "--sudo" => sudo = true,
-            "--no-journal" => no_journal = true,
+            "--no-recording" | "--no-journal" => no_recording = true,
             "--namespace" => {
                 initial_scope = Some(arguments.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--namespace requires a name")
@@ -2739,8 +2847,8 @@ fn main() -> io::Result<()> {
         if snapshot {
             command.arg("--snapshot");
         }
-        if no_journal {
-            command.arg("--no-journal");
+        if no_recording {
+            command.arg("--no-recording");
         }
         if let Some(name) = &initial_scope {
             command.args(["--namespace", name]);
@@ -2776,8 +2884,8 @@ fn main() -> io::Result<()> {
             Err(error) => app.toast(format!("Layout could not be loaded: {error}")),
         }
         app.watch = Some(NetworkWatch::new());
-        if !no_journal {
-            app.packet_journal.enable();
+        if !no_recording {
+            app.recording.enable();
         }
     }
     app.refresh(true);
@@ -2791,7 +2899,11 @@ fn main() -> io::Result<()> {
     }
     let result = terminal_loop(&mut app);
     app.packets.stop();
-    app.packet_journal.pause(&app.snapshot);
+    app.recording.pause(&app.snapshot);
+    app.clear_packet_caches();
+    if let Some(export) = app.export_result.take() {
+        let _ = export.recv();
+    }
     app.worker.finish();
     result
 }
