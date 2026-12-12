@@ -20,7 +20,7 @@ def checked(*args):
 class Terminal:
     def __init__(self, socket, args):
         self.prefix = ("tmux", "-S", str(socket), "-f", "/dev/null")
-        self.tmux("new-session", "-d", "-s", "test", "-x", "160", "-y", "36", join(args))
+        self.tmux("new-session", "-d", "-s", "test", "-x", "160", "-y", "44", join(args))
         self.tmux("set-option", "remain-on-exit", "on")
 
     def tmux(self, *args):
@@ -441,12 +441,39 @@ def workspace(container):
             else:
                 raise AssertionError(terminal.screen())
             terminal.drag(divider + 8, row, -8)
+            terminal.keys("P", "Enter")
+            terminal.expect("Network Explorer ▾")
+            terminal.keys("L", "Down", "Enter")
+
+            def divider_columns():
+                line = terminal.screen().splitlines()[row - 1]
+                return [column for column, char in enumerate(line, 1) if char == "↔"]
+
+            # Side by side puts both dividers in the same row. Wait for the
+            # preset so this tests a divider at the root of the split tree.
+            left, middle = 54, 107
+            for _ in range(20):
+                if divider_columns() == [left, middle]:
+                    break
+                sleep(0.08)
+            else:
+                raise AssertionError(terminal.screen())
+            terminal.drag(middle, row, 8)
+            for _ in range(20):
+                if divider_columns() == [left, middle + 8]:
+                    break
+                sleep(0.08)
+            else:
+                raise AssertionError(terminal.screen())
+            terminal.keys("L", "End", "Up", "Enter")
+            terminal.expect("Topology ▾", "Inspector ▾", absent=("Network Explorer ▾",))
             terminal.keys("1")
-            print("PASS pane view changes, swapping, and dragging the divider")
+            print("PASS pane view changes, swapping, and resizing the middle pane with its left edge fixed")
 
             terminal.keys("p", "Home", "Down", "Down", "Enter")
             terminal.expect("Network Explorer")
-            terminal.keys("1", "Down", "Down", "Down")
+            terminal.keys("1")
+            terminal.click("b0  ↔ alpha / a0")
             terminal.expect("b0  ↔ alpha / a0", "Addresses", "192.0.2.2/24", "fd00::2/64")
             terminal.keys("Enter")
             terminal.expect("Namespace  alpha  (", "a0  ↔ beta / b0")

@@ -16,7 +16,7 @@ struct Topic {
 const TOPICS: &[Topic] = &[
     Topic { group: "Workspace", title: "Layout and navigation", sections: &[
         ("Open and arrange views", "Use [+] or P to add a view, [×] or X to close one, and p to change the focused pane’s view. Tab and Shift+Tab move focus. L previews layouts. Z maximizes or restores a pane."),
-        ("Move and resize", "Drag a title onto another pane to swap it or near an edge to dock. Shift+drag forces a swap. M starts keyboard move mode. Tab picks the target, arrows pick an edge, Space selects swap, and Enter applies it. Drag a divider or use Alt+arrows to resize."),
+        ("Move and resize", "Drag a title onto another pane to swap it or near an edge to dock. Shift+drag forces a swap. M starts keyboard move mode. Tab picks the target, arrows pick an edge, Space selects swap, and Enter applies it. Drag the right or bottom divider to resize a pane. Its leading edge stays fixed and panes beyond it slide. Alt+arrows moves the nearest divider."),
         ("Small terminals", "When a layout cannot fit, the workspace uses a compact arrangement. If only one pane fits, use Tab to cycle panes. Widen the terminal to restore the saved layout."),
     ] },
     Topic { group: "Workspace", title: "Scopes and selection", sections: &[

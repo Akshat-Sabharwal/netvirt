@@ -2351,10 +2351,15 @@ impl App {
                 m.kind,
                 MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
             ) {
+                if let Some(original) = &self.resize_origin {
+                    self.workspace = original.clone();
+                }
                 self.workspace.resize_at(self.hit.workspace, divider, point);
                 if m.kind == MouseEventKind::Up(MouseButton::Left) {
                     self.workspace.dragging = None;
                     self.resize_origin = None;
+                } else {
+                    self.workspace.dragging = Some(divider);
                 }
                 return;
             }

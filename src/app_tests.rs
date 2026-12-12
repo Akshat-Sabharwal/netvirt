@@ -1165,6 +1165,65 @@ fn divider_drag_resizes_both_panes_horizontally_and_when_stacked() {
 }
 
 #[test]
+fn middle_pane_drag_keeps_its_leading_edge_fixed() {
+    for (preset, axis) in [(Preset::Columns, Axis::Columns), (Preset::Rows, Axis::Rows)] {
+        let mut fixture = Fixture::new();
+        fixture
+            .app
+            .workspace
+            .add_beside(1, View::Explorer, Rect::new(0, 0, 85, 40));
+        fixture.app.workspace.apply_preset(preset);
+        frame(&mut fixture.app, 160, 65);
+        let original = fixture.app.hit.pane_frames;
+        let divider = fixture.app.hit.dividers[0];
+        let start = divider.as_position();
+        let target = match axis {
+            Axis::Columns => Position::new(start.x + 8, start.y),
+            Axis::Rows => Position::new(start.x, start.y + 8),
+        };
+        mouse(
+            &mut fixture.app,
+            start,
+            MouseEventKind::Down(MouseButton::Left),
+        );
+        mouse(
+            &mut fixture.app,
+            target,
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        frame(&mut fixture.app, 160, 65);
+        let moved = fixture.app.hit.pane_frames;
+        assert_eq!(moved[0], original[0]);
+        assert_eq!(moved[1].as_position(), original[1].as_position());
+        match axis {
+            Axis::Columns => {
+                assert_eq!(moved[1].width, original[1].width + 8);
+                assert_eq!(moved[2].x, original[2].x + 8);
+            }
+            Axis::Rows => {
+                assert_eq!(moved[1].height, original[1].height + 8);
+                assert_eq!(moved[2].y, original[2].y + 8);
+            }
+        }
+        // Drag beyond the minimum and back before releasing.
+        let beyond = fixture.app.hit.workspace;
+        mouse(
+            &mut fixture.app,
+            Position::new(beyond.right(), beyond.bottom()),
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        frame(&mut fixture.app, 160, 65);
+        mouse(
+            &mut fixture.app,
+            start,
+            MouseEventKind::Up(MouseButton::Left),
+        );
+        frame(&mut fixture.app, 160, 65);
+        assert_eq!(fixture.app.hit.pane_frames, original);
+    }
+}
+
+#[test]
 fn network_notification_while_loading_queues_a_fresh_inventory_read() {
     let mut fixture = Fixture::new();
     fixture.app.refresh(false);

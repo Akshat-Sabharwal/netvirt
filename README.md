@@ -43,7 +43,7 @@ Use **[+]** or `P` to add a view, and **[×]** or `X` to close a pane. Click a t
 
 Press `M` to move the focused pane with the keyboard. Use `Tab` or `Shift+Tab` to choose a destination, use the arrows to pick a docking edge or `Space` to swap, then press `Enter` to apply. `Esc` cancels.
 
-Drag the divider between panes to resize that split. **Alt + arrows** moves the nearest divider on that axis. Panes keep enough room for their contents and share the available space. **Layout** (`L`) offers Grid, Side by side, Stacked, and a reset to the original workspace. Use `Z` to maximize or restore the focused pane, and `Tab` or `Shift+Tab` to cycle focus.
+Drag a pane’s right or bottom divider to resize it. Its left or top edge stays fixed. Panes beyond the divider slide along the same row or column, with the farthest panes giving up space first. **Alt + arrows** moves the nearest divider on that axis. **Layout** (`L`) offers Grid, Side by side, Stacked, and a reset to the original workspace. Use `Z` to maximize or restore the focused pane, and `Tab` or `Shift+Tab` to cycle focus.
 
 When the terminal shrinks, a temporary compact layout takes over. On very small terminals, `Tab` switches between full-size panes. Widen the terminal to recover your arrangement. The live app saves pane arrangement and divider sizes to `/var/lib/vis-virt-net/layout.json`.
 

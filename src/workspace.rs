@@ -255,21 +255,138 @@ impl Tile {
         }
     }
 
+    fn at_mut(&mut self, path: &[bool]) -> &mut Self {
+        let Some((side, tail)) = path.split_first() else {
+            return self;
+        };
+        let Self::Split { first, second, .. } = self else {
+            unreachable!("path points to a split")
+        };
+        if *side {
+            second.at_mut(tail)
+        } else {
+            first.at_mut(tail)
+        }
+    }
+
     fn resize(&mut self, path: &[bool], next: u16) {
+        let Self::Split { ratio, .. } = self.at_mut(path) else {
+            unreachable!("path points to a split")
+        };
+        *ratio = next;
+    }
+
+    fn trailing_slack(&self, views: &[View], along: Axis, span: u16) -> u16 {
+        match self {
+            Self::Pane(id) => span - views[*id].minimum().along(along),
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } if *axis == along => {
+                let space = span - 1;
+                let cut = split_cut(
+                    space,
+                    *ratio,
+                    first.minimum(views).along(along),
+                    second.minimum(views).along(along),
+                );
+                second.trailing_slack(views, along, space - cut)
+            }
+            Self::Split { first, second, .. } => first
+                .trailing_slack(views, along, span)
+                .min(second.trailing_slack(views, along, span)),
+        }
+    }
+
+    // Keep leading boundaries in place within this subtree. A smaller span
+    // takes space from the far edge first, then from the preceding panes.
+    fn resize_trailing(&mut self, views: &[View], along: Axis, old_span: u16, new_span: u16) {
+        if old_span == new_span {
+            return;
+        }
         let Self::Split {
+            axis,
             ratio,
             first,
             second,
-            ..
         } = self
         else {
-            unreachable!("path points to a split")
+            return;
         };
-        match path.split_first() {
-            None => *ratio = next,
-            Some((true, tail)) => second.resize(tail, next),
-            Some((false, tail)) => first.resize(tail, next),
+        if *axis != along {
+            first.resize_trailing(views, along, old_span, new_span);
+            second.resize_trailing(views, along, old_span, new_span);
+            return;
         }
+        let old_space = old_span - 1;
+        let new_space = new_span - 1;
+        let first_min = first.minimum(views).along(along);
+        let second_min = second.minimum(views).along(along);
+        let old_cut = split_cut(old_space, *ratio, first_min, second_min);
+        let new_cut = old_cut.min(new_space - second_min);
+        first.resize_trailing(views, along, old_cut, new_cut);
+        second.resize_trailing(views, along, old_space - old_cut, new_space - new_cut);
+        *ratio = ratio_for_cut(new_space, new_cut);
+    }
+
+    fn collect_bands(&self, views: &[View], along: Axis, span: u16, bands: &mut Vec<Band>) {
+        if let Self::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        {
+            if *axis == along {
+                let space = span - 1;
+                let cut = split_cut(
+                    space,
+                    *ratio,
+                    first.minimum(views).along(along),
+                    second.minimum(views).along(along),
+                );
+                first.collect_bands(views, along, cut, bands);
+                second.collect_bands(views, along, space - cut, bands);
+                return;
+            }
+        }
+        bands.push(Band {
+            span,
+            resized: span,
+            minimum: self.minimum(views).along(along),
+            trailing_slack: self.trailing_slack(views, along, span),
+        });
+    }
+
+    fn apply_bands(
+        &mut self,
+        views: &[View],
+        along: Axis,
+        bands: &mut std::slice::Iter<'_, Band>,
+    ) -> (u16, u16) {
+        if let Self::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        {
+            if *axis == along {
+                let (old_first, new_first) = first.apply_bands(views, along, bands);
+                let (old_second, new_second) = second.apply_bands(views, along, bands);
+                let old_space = old_first + old_second;
+                let new_space = new_first + new_second;
+                if old_space != new_space || old_first != new_first {
+                    *ratio = ratio_for_cut(new_space, new_first);
+                }
+                return (old_space + 1, new_space + 1);
+            }
+        }
+        let band = bands.next().expect("each band has a size");
+        self.resize_trailing(views, along, band.span, band.resized);
+        (band.span, band.resized)
     }
 
     fn valid_ratios(&self) -> bool {
@@ -283,6 +400,15 @@ impl Tile {
             } => u32::from(*ratio) <= SCALE && first.valid_ratios() && second.valid_ratios(),
         }
     }
+}
+
+fn split_cut(space: u16, ratio: u16, first_min: u16, second_min: u16) -> u16 {
+    let desired = ((u32::from(space) * u32::from(ratio) + SCALE / 2) / SCALE) as u16;
+    desired.clamp(first_min, space - second_min)
+}
+
+fn ratio_for_cut(space: u16, cut: u16) -> u16 {
+    ((u32::from(cut) * SCALE + u32::from(space) / 2) / u32::from(space)) as u16
 }
 
 fn arrange(panes: &[usize], axis: Axis) -> Tile {
@@ -429,7 +555,13 @@ struct Divider {
     bounds: Rect,
     path: Vec<bool>,
     axis: Axis,
-    minimum: (u16, u16),
+}
+
+struct Band {
+    span: u16,
+    resized: u16,
+    minimum: u16,
+    trailing_slack: u16,
 }
 
 impl Workspace {
@@ -634,24 +766,70 @@ impl Workspace {
     }
 
     pub fn resize_at(&mut self, area: Rect, divider: usize, point: Position) {
-        let layout = self.layout(area);
+        let mut layout = self.layout(area);
         let Some(grip) = layout.geometry.get(divider) else {
             return;
         };
-        let (offset, span) = match grip.axis {
-            Axis::Rows => (point.y.saturating_sub(grip.bounds.y), grip.bounds.height),
-            Axis::Columns => (point.x.saturating_sub(grip.bounds.x), grip.bounds.width),
+        // Contiguous splits on the same axis form one run of panes. A
+        // perpendicular split keeps the resize local to its row or column.
+        let mut path = grip.path.as_slice();
+        while let Some((_, parent)) = path.split_last() {
+            if matches!(layout.tree.at(parent), Tile::Split { axis, .. } if *axis == grip.axis) {
+                path = parent;
+            } else {
+                break;
+            }
+        }
+        let bounds = layout
+            .geometry
+            .iter()
+            .find(|item| item.path == path)
+            .expect("resize group has a divider")
+            .bounds;
+        let edge = layout.dividers[divider];
+        let (origin, span, edge, target) = match grip.axis {
+            Axis::Rows => (bounds.y, bounds.height, edge.y, point.y),
+            Axis::Columns => (bounds.x, bounds.width, edge.x, point.x),
         };
-        let space = span - 1;
-        let (first, second) = grip.minimum;
-        let cells = offset.clamp(first, space - second);
-        let next = (u32::from(cells) * SCALE).div_ceil(u32::from(space)) as u16;
-        if layout.presentation == Presentation::Planned {
-            self.tree.resize(&grip.path, next);
+        let group = layout.tree.at_mut(path);
+        let mut bands = Vec::new();
+        group.collect_bands(&self.views, grip.axis, span, &mut bands);
+        let active = bands
+            .iter()
+            .scan(origin, |start, band| {
+                let end = *start + band.span;
+                *start = end.saturating_add(1);
+                Some(end)
+            })
+            .position(|end| end == edge)
+            .expect("divider separates two bands");
+        let (leading, trailing) = bands.split_at_mut(active + 1);
+        let active = &mut leading[active];
+        let room: u16 = trailing.iter().map(|band| band.span - band.minimum).sum();
+        let delta = (i32::from(target) - i32::from(edge))
+            .clamp(-i32::from(active.trailing_slack), i32::from(room));
+        if delta == 0 {
+            return;
+        }
+        active.resized = (i32::from(active.span) + delta) as u16;
+        if delta < 0 {
+            trailing
+                .last_mut()
+                .expect("a divider has panes after it")
+                .resized += (-delta) as u16;
         } else {
-            let mut tree = layout.tree;
-            tree.resize(&grip.path, next);
-            self.compact = Some((layout.presentation, tree));
+            let mut remaining = delta as u16;
+            for band in trailing.iter_mut().rev() {
+                let take = remaining.min(band.span - band.minimum);
+                band.resized -= take;
+                remaining -= take;
+            }
+        }
+        group.apply_bands(&self.views, grip.axis, &mut bands.iter());
+        if layout.presentation == Presentation::Planned {
+            self.tree = layout.tree;
+        } else {
+            self.compact = Some((layout.presentation, layout.tree));
         }
     }
 
@@ -714,12 +892,12 @@ impl Workspace {
         } else {
             area.width - 1
         };
-        let minimum = (
+        let cut = split_cut(
+            space,
+            *ratio,
             first.minimum(&self.views).along(*axis),
             second.minimum(&self.views).along(*axis),
         );
-        let desired = ((u32::from(space) * u32::from(*ratio) + SCALE / 2) / SCALE) as u16;
-        let cut = desired.clamp(minimum.0, space - minimum.1);
         let segment = |offset, length| {
             if stacked {
                 Rect::new(area.x, area.y + offset, area.width, length)
@@ -733,7 +911,6 @@ impl Workspace {
             bounds: area,
             path: path.clone(),
             axis: *axis,
-            minimum,
         });
         path.push(false);
         self.place(first, segment(0, cut), path, result);
@@ -788,10 +965,12 @@ mod tests {
         let mut workspace = four();
         workspace.apply_preset(Preset::Columns);
         let wide = Rect::new(0, 0, 160, 40);
-        let edge = workspace.layout(wide).dividers[0];
+        let before = workspace.layout(wide);
+        let edge = before.dividers[0];
         workspace.resize_at(wide, 0, Position::new(0, edge.y));
         let planned = workspace.layout(wide);
-        assert_eq!(planned.dividers[0].x, 30 + 1 + 24);
+        assert_eq!(planned.panes[0], before.panes[0]);
+        assert_eq!(planned.dividers[0].x, before.panes[1].x + 24);
         let desired = workspace.saved();
 
         let narrow = Rect::new(0, 0, 47, 41);
@@ -800,6 +979,37 @@ mod tests {
         workspace.resize_at(narrow, 0, Position::new(0, compact.dividers[0].y + 2));
         assert_eq!(workspace.saved(), desired);
         assert_eq!(workspace.layout(wide).dividers, planned.dividers);
+    }
+
+    #[test]
+    fn a_nested_divider_pushes_panes_in_the_same_run() {
+        let mut workspace = four();
+        workspace.apply_preset(Preset::Columns);
+        let area = Rect::new(3, 4, 220, 40);
+        let [left, middle, next, last] = workspace.order().try_into().unwrap();
+        let before = workspace.layout(area);
+        let id = before
+            .dividers
+            .iter()
+            .position(|edge| edge.x == before.panes[left].right())
+            .unwrap();
+        let edge = before.dividers[id];
+
+        workspace.resize_at(area, id, Position::new(edge.x + 8, edge.y));
+        let moved = workspace.layout(area);
+        assert_eq!(moved.panes[left].width, before.panes[left].width + 8);
+        for pane in [middle, next] {
+            assert_eq!(moved.panes[pane].x, before.panes[pane].x + 8);
+            assert_eq!(moved.panes[pane].width, before.panes[pane].width);
+        }
+        assert_eq!(moved.panes[last].right(), area.right());
+        assert_eq!(moved.panes[last].width, before.panes[last].width - 8);
+
+        workspace.resize_at(area, id, Position::new(area.right(), edge.y));
+        let clamped = workspace.layout(area);
+        for pane in [middle, next, last] {
+            assert_eq!(clamped.panes[pane].width, workspace.views[pane].minimum().0);
+        }
     }
 
     #[test]
