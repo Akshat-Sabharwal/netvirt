@@ -832,6 +832,38 @@ fn raw_command_completion_is_a_clickable_column_and_does_not_run() {
 }
 
 #[test]
+fn shifted_tab_reverses_pane_focus_and_command_completions() {
+    let mut fixture = Fixture::new();
+    let original = fixture.app.workspace.focused;
+    fixture.key(KeyCode::Tab);
+    assert_ne!(fixture.app.workspace.focused, original);
+    fixture
+        .app
+        .key(event::KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+    assert_eq!(fixture.app.workspace.focused, original);
+
+    fixture.key(KeyCode::Char(':'));
+    fixture.type_text("ip route ");
+    let choices = fixture.app.command_candidates("ip route ");
+    for (key, expected) in [
+        (KeyCode::BackTab, &choices.last().unwrap().value),
+        (KeyCode::Tab, &choices[0].value),
+        (KeyCode::Tab, &choices[1].value),
+        (KeyCode::BackTab, &choices[0].value),
+    ] {
+        fixture.key(key);
+        assert!(matches!(&fixture.app.mode, Mode::Command(text) if text == expected));
+    }
+    fixture.key(KeyCode::Down);
+    assert_eq!(fixture.app.command_choice, Some(1));
+    fixture.key(KeyCode::Tab);
+    assert!(matches!(&fixture.app.mode, Mode::Command(text) if text == &choices[1].value));
+    fixture.key(KeyCode::BackTab);
+    assert!(matches!(&fixture.app.mode, Mode::Command(text) if text == &choices[0].value));
+    assert!(fixture.commands.try_recv().is_err());
+}
+
+#[test]
 fn third_pane_uses_the_missing_view_and_each_splitter_can_move_independently() {
     let mut fixture = Fixture::new();
     frame(&mut fixture.app, 160, 40);

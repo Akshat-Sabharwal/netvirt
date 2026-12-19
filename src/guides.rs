@@ -16,8 +16,8 @@ struct Topic {
 const TOPICS: &[Topic] = &[
     Topic { group: "Workspace", title: "Layout and navigation", sections: &[
         ("Open and arrange views", "Use [+] or P to add a view, [×] or X to close one, and p to change the focused pane’s view. Tab and Shift+Tab move focus. L previews layouts. Z maximizes or restores a pane."),
-        ("Move and resize", "Drag a title onto another pane to swap it or near an edge to dock. Shift+drag forces a swap. M starts keyboard move mode. Tab picks the target, arrows pick an edge, Space selects swap, and Enter applies it. Drag the right or bottom divider to resize a pane. Its leading edge stays fixed and panes beyond it slide. Alt+arrows moves the nearest divider."),
-        ("Small terminals", "When a layout cannot fit, the workspace uses a compact arrangement. If only one pane fits, use Tab to cycle panes. Widen the terminal to restore the saved layout."),
+        ("Move and resize", "Drag a title onto another pane to swap it or near an edge to dock. Shift+drag forces a swap. M starts keyboard move mode. Tab and Shift+Tab cycle targets, arrows pick an edge, Space selects swap, and Enter applies it. Drag the right or bottom divider to resize a pane. Its leading edge stays fixed and panes beyond it slide. Alt+arrows moves the nearest divider."),
+        ("Small terminals", "When a layout cannot fit, the workspace uses a compact arrangement. If only one pane fits, use Tab and Shift+Tab to cycle panes. Widen the terminal to restore the saved layout."),
     ] },
     Topic { group: "Workspace", title: "Scopes and selection", sections: &[
         ("Shared scope", "Use n in the workspace or g in a network pane. A scope change updates the linked panes. Within a pane’s Scope picker, Space selects This pane only. Follow shared scope links it again."),
@@ -37,9 +37,9 @@ const TOPICS: &[Topic] = &[
     ] },
     Topic { group: "Panes", title: "Traffic", sections: &[
         ("Record and select", "Press F7 for packet history. Live recording starts by default and covers the shared scope and any independent Traffic scope. F2 pauses and resumes it. The packet list follows selection within scope. Press v for the whole scope."),
-        ("Filter and inspect", "Press / for guided filters or F5 for expressions. Use Tab to cycle suggestions and Enter to apply. Ctrl-X clears the guided form. F3 changes the sort order. Select a packet and press Enter. Tab switches between Summary and Bytes. Arrow keys or Page Up/Down page through the hex view."),
+        ("Filter and inspect", "Press / for guided filters or F5 for expressions. Use Tab and Shift+Tab to cycle suggestions, arrows to move between fields, and Enter to apply. Ctrl-X clears the guided form. F3 changes the sort order. Select a packet and press Enter. Tab and Shift+Tab switch between Summary and Bytes. Arrow keys or Page Up/Down page through the hex view."),
         ("Capture a specific interface", "Select an interface and press F6 to open manual capture. Press F2 to start or stop it. The capture retains frames for the current session until cache cleanup."),
-        ("Export and archive", "Open Export in Traffic or press F4 while it is focused. Choose filtered packets, the complete packet history, or a network inventory export. The up and down arrows choose the export type. Tab completes the file path. Enter saves. Packet history is stored on disk; the in-memory cache clears every four hours and ends with the session."),
+        ("Export and archive", "Open Export in Traffic or press F4 while it is focused. Choose filtered packets, the complete packet history, or a network inventory export. The up and down arrows choose the export type. Tab and Shift+Tab cycle file path completions. Enter saves. Packet history is stored on disk; the in-memory cache clears every four hours and ends with the session."),
     ] },
     Topic { group: "Panes", title: "Command output", sections: &[
         ("Review a command", "Press 4 to open the latest command output alongside Inspector. Add the view from the pane picker to keep it open. Use arrows or Page Up/Down to scroll long output."),
@@ -49,11 +49,11 @@ const TOPICS: &[Topic] = &[
     ] },
     Topic { group: "Actions", title: "Guided forms", sections: &[
         ("Choose an operation", "The bottom row opens Create (c), Add (a), Set (s), Connect (w), Remove (d), and Inspect (i). Choose a resource, then its operation. Escape moves back."),
-        ("Edit fields and run", "Use up and down to change fields, Tab to cycle suggestions, and Ctrl-U to clear text. You can click a suggestion. Review the command below the form and press Enter to run it. Press 4 to review the result."),
+        ("Edit fields and run", "Use up and down to change fields, Tab and Shift+Tab to cycle suggestions, and Ctrl-U to clear text. You can click a suggestion. Review the command below the form and press Enter to run it. Press 4 to review the result."),
         ("Work within a scope", "Available namespaces and interfaces follow the focused pane’s scope. Select an interface to fill it in. Clear the selection on the canvas to choose from the namespace or group."),
     ] },
     Topic { group: "Actions", title: "Native command bar", sections: &[
-        ("Enter a command", "Press : to open the command bar. Tab cycles suggestions, arrows choose an entry, and clicking a suggestion fills it. Enter runs the previewed command. Escape closes the editor."),
+        ("Enter a command", "Press : to open the command bar. Tab and Shift+Tab cycle suggestions, arrows choose an entry, and clicking a suggestion fills it. Enter runs the previewed command. Escape closes the editor."),
         ("Command context", "The focused pane determines the default namespace. An explicit namespace option on ip takes priority. The command preview shows which command will run. Press 4 to check the output."),
     ] },
     Topic { group: "Configuration", title: "Theme and shortcuts", sections: &[
@@ -134,6 +134,15 @@ impl Guide {
             _ => return false,
         }
         true
+    }
+
+    pub fn cycle_topic(&mut self, reverse: bool) {
+        let topic = crate::cycle_index(self.selected, reverse, TOPICS.len());
+        if self.reading {
+            self.open(topic);
+        } else {
+            self.selected = topic;
+        }
     }
 
     pub fn mouse(&mut self, point: Position, down: bool, wheel: i32, hits: &HitAreas) {

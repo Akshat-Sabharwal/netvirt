@@ -18,6 +18,7 @@ Requires Linux and `iproute2`. Install `ping` for connectivity checks and `tcpdu
 
 - `F1`: guides and workflows; `?`: keyboard shortcuts
 - `n`: select namespace; `g`: select scope
+- `Tab` / `Shift+Tab`: cycle panes, choices, or completions forward or backward; arrows navigate
 - `c`, `a`, `s`, `w`, `d`, `i`: create, add, set, connect, remove, inspect
 - `:`: run a supported native networking command
 - `F7`: traffic; `F6`: capture; `F4`: export

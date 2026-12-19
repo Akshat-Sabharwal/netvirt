@@ -19,23 +19,33 @@ impl Cycle {
     pub fn apply(
         &mut self,
         input: &mut String,
+        reverse: bool,
         choices: impl FnOnce(&str) -> Vec<Candidate>,
     ) -> bool {
-        self.apply_at(input, 0, choices)
+        self.apply_at(input, None, reverse, choices)
     }
 
     pub fn apply_at(
         &mut self,
         input: &mut String,
-        first: usize,
+        first: Option<usize>,
+        reverse: bool,
         choices: impl FnOnce(&str) -> Vec<Candidate>,
     ) -> bool {
-        if self.choices.is_empty() || self.last != *input {
+        let active = !self.choices.is_empty() && self.last == *input;
+        if !active {
             self.choices = choices(input);
-            self.index = first % self.choices.len().max(1);
-        } else {
-            self.index = (self.index + 1) % self.choices.len();
         }
+        let count = self.choices.len();
+        if count == 0 {
+            return false;
+        }
+        self.index = match first {
+            Some(index) => index % count,
+            None if active => crate::cycle_index(self.index, reverse, count),
+            None if reverse => count - 1,
+            None => 0,
+        };
         let Some(choice) = self.choices.get(self.index) else {
             return false;
         };
@@ -339,10 +349,14 @@ mod tests {
 
         let mut text = "ip route ".into();
         let mut cycle = Cycle::default();
-        assert!(cycle.apply(&mut text, complete));
+        assert!(cycle.apply(&mut text, false, complete));
         let first = text.clone();
-        assert!(cycle.apply(&mut text, complete));
+        assert!(cycle.apply(&mut text, false, complete));
         assert_ne!(text, first);
         assert!(text.starts_with("ip route "));
+        assert!(cycle.apply(&mut text, true, complete));
+        assert_eq!(text, first);
+        assert!(cycle.apply(&mut text, true, complete));
+        assert_eq!(text, complete("ip route ").last().unwrap().value);
     }
 }

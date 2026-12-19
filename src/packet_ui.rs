@@ -441,7 +441,7 @@ impl Browser {
                 self.message.clear();
                 return Request::Stay;
             }
-            (Field::Filter, KeyCode::Up | KeyCode::Down | KeyCode::BackTab) => {
+            (Field::Filter, KeyCode::Up | KeyCode::Down) => {
                 let increment = if key.code == KeyCode::Down {
                     1
                 } else {
@@ -452,20 +452,21 @@ impl Browser {
                 self.message.clear();
                 return Request::Stay;
             }
-            (Field::Filter, KeyCode::Tab) => {
+            (Field::Filter, KeyCode::Tab | KeyCode::BackTab) => {
                 let candidates = self.guided_choices(history, recording, scopes);
-                if !self
-                    .completion
-                    .apply(&mut self.filter_values[self.filter_field], |_| candidates)
-                {
-                    self.filter_field = (self.filter_field + 1) % FILTER_FIELDS.len();
-                }
+                self.completion.apply(
+                    &mut self.filter_values[self.filter_field],
+                    key.code == KeyCode::BackTab,
+                    |_| candidates,
+                );
                 return Request::Stay;
             }
-            (Field::Advanced, KeyCode::Tab) => {
-                self.completion.apply(&mut self.filter_edit, |input| {
-                    filter_candidates(input, history, recording, scopes)
-                });
+            (Field::Advanced, KeyCode::Tab | KeyCode::BackTab) => {
+                self.completion.apply(
+                    &mut self.filter_edit,
+                    key.code == KeyCode::BackTab,
+                    |input| filter_candidates(input, history, recording, scopes),
+                );
                 self.message.clear();
                 return Request::Stay;
             }
@@ -531,7 +532,7 @@ impl Browser {
             }
             KeyCode::Char('/') => self.begin_filter(false),
             KeyCode::F(5) => self.begin_filter(true),
-            KeyCode::Tab if self.page.is_some() => self.toggle_detail(),
+            KeyCode::Tab | KeyCode::BackTab if self.page.is_some() => self.toggle_detail(),
             KeyCode::Enter => {
                 if self.page.take().is_none() {
                     if let Ok(records) = filtered(history, &self.filter, self.sort) {
@@ -978,7 +979,7 @@ pub(super) fn render(
     } else if !history.notice.is_empty() {
         &history.notice
     } else if matches!(browser.field, Field::Advanced) {
-        "Tab completes · Enter applies · Esc cancels"
+        "Tab/Shift+Tab complete · Enter applies · Esc cancels"
     } else {
         ""
     };
@@ -1262,7 +1263,7 @@ fn draw_detail(
         frame.render_widget(
             Line::styled(
                 format!(
-                    "Bytes {offset}–{end} / {}   ↑↓ page · Tab summary",
+                    "Bytes {offset}–{end} / {}   ↑↓ page · Tab/Shift+Tab summary",
                     packet.bytes().len()
                 ),
                 theme::MUTED,
@@ -1279,7 +1280,7 @@ fn draw_detail(
             Rect::new(area.x, area.y + 2, area.width, visible as u16),
         );
         frame.render_widget(
-            Line::styled("↑↓ Scroll · Tab bytes · Esc back", theme::MUTED),
+            Line::styled("↑↓ Scroll · Tab/Shift+Tab bytes · Esc back", theme::MUTED),
             row(area.height - 1),
         );
     }
@@ -1367,13 +1368,13 @@ fn draw_filter(
             browser.message.as_str(),
             ratatui::style::Style::default().fg(theme::ERROR),
         )
-    } else if area.width >= 65 {
+    } else if area.width >= 76 {
         (
-            "↑↓ field · Tab complete · Ctrl-X clear · Enter apply · Esc cancel",
+            "↑↓ field · Tab/Shift+Tab complete · Ctrl-X clear · Enter apply · Esc cancel",
             theme::MUTED,
         )
     } else {
-        ("↑↓ field · Tab · Enter · Esc", theme::MUTED)
+        ("↑↓ field · Tab/Shift+Tab · Enter · Esc", theme::MUTED)
     };
     frame.render_widget(Line::styled(note, style), row(area.height - 1));
     hits
@@ -1415,6 +1416,8 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let line: String = (0..105).map(|x| buffer[(x, 2)].symbol()).collect();
         assert!(line.starts_with("000110") && line.contains("│AAAAAAAAAAAAAAAA│"));
+        browser.key(KeyEvent::from(KeyCode::BackTab), &history, None, &[], &hits);
+        assert!(!browser.bytes_only && browser.showing_detail());
     }
 
     #[test]
@@ -1446,6 +1449,39 @@ mod tests {
         browser.input().unwrap().clear();
         press(&mut browser, KeyCode::Esc);
         assert_eq!(browser.filter, "type=ICMP from=blue/eth-blue");
+    }
+
+    #[test]
+    fn filter_completion_cycles_in_both_directions_and_arrows_move_fields() {
+        let mut browser = Browser::default();
+        let history = History::default();
+        let hits = HitAreas::default();
+        browser.key(
+            KeyEvent::from(KeyCode::Char('/')),
+            &history,
+            None,
+            &[],
+            &hits,
+        );
+        let choices = browser.guided_choices(&history, None, &[]);
+        for (key, expected) in [
+            (KeyCode::BackTab, &choices.last().unwrap().value),
+            (KeyCode::Tab, &choices[0].value),
+            (KeyCode::BackTab, &choices.last().unwrap().value),
+        ] {
+            browser.key(KeyEvent::from(key), &history, None, &[], &hits);
+            assert_eq!(browser.filter_field, 0);
+            assert_eq!(&browser.filter_values[0], expected);
+        }
+        browser.key(KeyEvent::from(KeyCode::Down), &history, None, &[], &hits);
+        assert_eq!(browser.filter_field, 1);
+        browser.key(KeyEvent::from(KeyCode::Esc), &history, None, &[], &hits);
+        browser.key(KeyEvent::from(KeyCode::F(5)), &history, None, &[], &hits);
+        let choices = filter_candidates("", &history, None, &[]);
+        browser.key(KeyEvent::from(KeyCode::BackTab), &history, None, &[], &hits);
+        assert_eq!(browser.filter_edit, choices.last().unwrap().value);
+        browser.key(KeyEvent::from(KeyCode::Tab), &history, None, &[], &hits);
+        assert_eq!(browser.filter_edit, choices[0].value);
     }
 
     #[test]

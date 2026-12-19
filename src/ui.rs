@@ -107,7 +107,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 "Drop on a title or inside to swap · edge to dock · Shift forces swap · Esc cancel"
             }
         } else if matches!(app.mode, Mode::MovePane { .. }) {
-            "Move pane · Tab target · arrows dock · Space swap · Enter apply · Esc cancel"
+            "Move pane · Tab/Shift+Tab target · arrows dock · Space swap · Enter apply · Esc cancel"
         } else if app.workspace.dragging.is_some() {
             "Resizing divider · Esc cancel"
         } else if matches!(app.mode, Mode::LayoutPicker { .. }) {
@@ -265,7 +265,7 @@ fn theme_editor(f: &mut ratatui::Frame, app: &mut App, area: Rect, role: usize, 
     let footer = base + 2 + (theme::SWATCHES.len() as u16).div_ceil(per_row);
     f.render_widget(
         Paragraph::new(format!(
-            "↑/↓ role  b bold: {}  Esc close",
+            "↑↓ role · ←→ channel · b bold: {} · Esc close",
             if app.palette.bold_headings {
                 "on"
             } else {
@@ -602,7 +602,10 @@ fn traffic_export(
         file,
     );
     f.render_widget(
-        Line::styled("↑↓ type · Tab completes path · Ctrl-U clears", theme::MUTED),
+        Line::styled(
+            "↑↓ type · Tab/Shift+Tab paths · Ctrl-U clears",
+            theme::MUTED,
+        ),
         hint,
     );
     app.hit.export_run = action_ui::button(f, buttons, 0, "[ Save · Enter ]");
@@ -1083,13 +1086,16 @@ fn native_command(
     let entries = choices.len().min(5) as u16;
     let hint = match (&argv, entries) {
         (_, 1..) => Span::styled(
-            "↑ / ↓ select · Tab cycles · Enter runs the command",
+            "↑↓ select · Tab/Shift+Tab cycle · Enter runs command",
             theme::MUTED,
         ),
         (Err(error), _) if !text.trim().is_empty() => {
             Span::styled(*error, Style::default().fg(theme::ERROR))
         }
-        _ => Span::styled("Tab completes commands, flags, and names", theme::MUTED),
+        _ => Span::styled(
+            "Tab/Shift+Tab complete commands, flags, and names",
+            theme::MUTED,
+        ),
     };
     let hint = Paragraph::new(Line::from(hint)).wrap(Wrap { trim: true });
     let hint_rows = hint.line_count(content_width).clamp(1, 2) as u16;
@@ -1399,7 +1405,8 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
                 ),
                 ("Shift + drag", "Swap anywhere on the target pane"),
                 ("M", "Move focused pane with the keyboard"),
-                ("Tab, arrows", "In Move, choose a pane or docking edge"),
+                ("Tab / Shift+Tab", "In Move, cycle target panes"),
+                ("Arrows", "In Move, choose a docking edge"),
                 (
                     "Space, Enter, Esc",
                     "In Move, choose swap, apply, or cancel",
@@ -1413,7 +1420,10 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
             &[
                 ("c a s w d i", "Open a guided operation"),
                 (":", "Open the native command bar"),
-                ("Tab", "Cycle autocomplete suggestions"),
+                (
+                    "Tab / Shift+Tab",
+                    "Cycle autocomplete suggestions forward or back",
+                ),
                 ("↑ / ↓", "Move between guided form fields"),
                 ("Ctrl-U", "Clear the current field"),
                 ("Enter, Esc", "Run the previewed command or go back"),
@@ -1428,7 +1438,7 @@ fn shortcuts(f: &mut ratatui::Frame, app: &mut App, area: Rect, scroll: usize) {
                 ("/, F5", "Guided and advanced filters"),
                 ("Ctrl-X", "Clear the guided filter form"),
                 (
-                    "Enter, Tab",
+                    "Enter, Tab / Shift+Tab",
                     "Open packet details, switch Summary and Bytes",
                 ),
                 (

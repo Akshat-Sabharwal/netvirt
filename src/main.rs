@@ -772,6 +772,10 @@ impl App {
     }
 
     fn step_namespace_picker(&mut self, delta: i32) {
+        self.move_namespace_picker(|index, count| step(index, delta, count));
+    }
+
+    fn move_namespace_picker(&mut self, choose: impl FnOnce(usize, usize) -> usize) {
         let mut order = vec![None];
         for group in namespaces::hierarchy(&self.snapshot.scopes, &self.folders.names) {
             group.visit(0, &mut |entry, _| order.push(Some(entry.choice())));
@@ -781,7 +785,7 @@ impl App {
             .iter()
             .position(|choice| *choice == current)
             .unwrap_or(0);
-        if let Some(choice) = order.get(step(index, delta, order.len())).cloned() {
+        if let Some(choice) = order.get(choose(index, order.len())).cloned() {
             self.set_picker_choice(choice);
         }
     }
@@ -1393,9 +1397,12 @@ impl App {
         }
     }
 
-    fn key(&mut self, k: event::KeyEvent) -> bool {
+    fn key(&mut self, mut k: event::KeyEvent) -> bool {
         if k.kind == KeyEventKind::Release {
             return false;
+        }
+        if k.code == KeyCode::Tab && k.modifiers.contains(KeyModifiers::SHIFT) {
+            k.code = KeyCode::BackTab;
         }
         self.canvas_drag = None;
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1427,7 +1434,7 @@ impl App {
                 return false;
             }
             if browser.editing()
-                || (k.code == KeyCode::Tab && browser.showing_detail())
+                || (matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && browser.showing_detail())
                 || (!divider_key
                     && matches!(
                         k.code,
@@ -1457,7 +1464,12 @@ impl App {
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         if !matches!(
             k.code,
-            KeyCode::Tab | KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') | KeyCode::Null
+            KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Char(' ')
+                | KeyCode::Null
         ) {
             self.completion.reset();
         }
@@ -1619,6 +1631,10 @@ impl App {
             Mode::LayoutPicker { mut cursor } => {
                 match k.code {
                     KeyCode::Esc => return false,
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        cursor =
+                            cycle_index(cursor, k.code == KeyCode::BackTab, Preset::ALL.len() + 1)
+                    }
                     KeyCode::Up => cursor = step(cursor, -1, Preset::ALL.len() + 1),
                     KeyCode::Down => cursor = step(cursor, 1, Preset::ALL.len() + 1),
                     KeyCode::Home => cursor = 0,
@@ -1648,6 +1664,9 @@ impl App {
                         return false;
                     }
                     KeyCode::Char(' ') => local = !local,
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        cursor = cycle_index(cursor, k.code == KeyCode::BackTab, choices.len())
+                    }
                     KeyCode::Up => cursor = step(cursor, -1, choices.len()),
                     KeyCode::Down => cursor = step(cursor, 1, choices.len()),
                     KeyCode::Home => cursor = 0,
@@ -1667,6 +1686,15 @@ impl App {
                 let mut changed = false;
                 match k.code {
                     KeyCode::Esc | KeyCode::Enter => return false,
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        let index = cycle_index(
+                            role * 3 + channel,
+                            k.code == KeyCode::BackTab,
+                            theme::ROLE_NAMES.len() * 3,
+                        );
+                        role = index / 3;
+                        channel = index % 3;
+                    }
                     KeyCode::Up => role = step(role, -1, theme::ROLE_NAMES.len()),
                     KeyCode::Down => role = step(role, 1, theme::ROLE_NAMES.len()),
                     KeyCode::Left => channel = step(channel, -1, 3),
@@ -1722,10 +1750,15 @@ impl App {
                         if next != choice {
                             choice = next;
                             path = export::TRAFFIC_OPTIONS[choice].2.into();
+                            self.completion.reset();
                         }
                     }
-                    KeyCode::Tab | KeyCode::Null => {
-                        self.completion.apply(&mut path, completion::paths);
+                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Null => {
+                        self.completion.apply(
+                            &mut path,
+                            k.code == KeyCode::BackTab,
+                            completion::paths,
+                        );
                     }
                     KeyCode::Backspace => {
                         path.pop();
@@ -1782,6 +1815,9 @@ impl App {
                     }
                     KeyCode::Up => item = step(item, -1, count),
                     KeyCode::Down => item = step(item, 1, count),
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        item = cycle_index(item, k.code == KeyCode::BackTab, count)
+                    }
                     KeyCode::Home => item = 0,
                     KeyCode::End => item = count.saturating_sub(1),
                     _ => {}
@@ -1792,6 +1828,12 @@ impl App {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
                     self.open_namespace_choice(self.picker_choice());
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.move_namespace_picker(|index, count| {
+                        cycle_index(index, k.code == KeyCode::BackTab, count)
+                    });
+                    self.mode = Mode::NamespacePicker;
                 }
                 _ => {
                     let delta = match k.code {
@@ -1825,6 +1867,10 @@ impl App {
             Mode::Guides => match k.code {
                 KeyCode::Esc | KeyCode::F(1) => {}
                 KeyCode::Char('p') => self.workspace.focused = self.workspace.show_guides(),
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.guides.cycle_topic(k.code == KeyCode::BackTab);
+                    self.mode = Mode::Guides;
+                }
                 _ => {
                     self.guides.key(k.code, &self.hit.guides);
                     self.mode = Mode::Guides;
@@ -1842,28 +1888,32 @@ impl App {
             }
             Mode::Command(mut s) => {
                 match k.code {
-                    KeyCode::Tab => {
+                    KeyCode::Tab | KeyCode::BackTab => {
                         let choices = self.command_candidates(&s);
-                        if let Some(choice) = self
-                            .command_choice
-                            .take()
-                            .and_then(|index| choices.get(index))
-                        {
-                            s.clone_from(&choice.value);
-                            self.completion.reset();
-                        } else {
-                            self.completion.apply(&mut s, |_| choices);
-                        }
+                        self.completion.apply_at(
+                            &mut s,
+                            self.command_choice.take(),
+                            k.code == KeyCode::BackTab,
+                            |_| choices,
+                        );
                     }
                     KeyCode::Up | KeyCode::Down => {
                         let count = self.command_candidates(&s).len();
                         if count > 0 {
-                            self.command_choice = Some(self.command_choice.map_or(
-                                if k.code == KeyCode::Up { count - 1 } else { 0 },
-                                |index| {
-                                    step(index, if k.code == KeyCode::Up { -1 } else { 1 }, count)
-                                },
-                            ));
+                            self.command_choice = Some(
+                                self.command_choice
+                                    .or_else(|| self.completion.selected(&s))
+                                    .map_or(
+                                        if k.code == KeyCode::Up { count - 1 } else { 0 },
+                                        |index| {
+                                            step(
+                                                index,
+                                                if k.code == KeyCode::Up { -1 } else { 1 },
+                                                count,
+                                            )
+                                        },
+                                    ),
+                            );
                         }
                     }
                     KeyCode::Esc => return false,
@@ -2883,6 +2933,13 @@ fn step(index: usize, delta: i32, length: usize) -> usize {
     index
         .saturating_add_signed(delta as isize)
         .min(length.saturating_sub(1))
+}
+
+fn cycle_index(index: usize, reverse: bool, length: usize) -> usize {
+    if length == 0 {
+        return 0;
+    }
+    (index + if reverse { length - 1 } else { 1 }) % length
 }
 
 fn default_collapsed() -> HashSet<Node> {

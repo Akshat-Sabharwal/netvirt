@@ -222,27 +222,27 @@ impl Wizard {
             let explicit = key.code == KeyCode::Null
                 || (key.code == KeyCode::Char(' ')
                     && key.modifiers.contains(KeyModifiers::CONTROL));
-            if explicit || key.code == KeyCode::Tab {
+            if explicit || matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
                 let suggestions = form_suggestions(form, scope, scopes, explicit);
                 if let Some(value) = form.values.get_mut(form.field) {
-                    let exact = suggestions
-                        .iter()
-                        .position(|candidate| candidate.value == *value);
-                    let next = exact.map_or(0, |index| index + 1);
-                    if (explicit
-                        || self.completion.active(value).is_some()
-                        || suggestions.len() > 1
-                        || exact.is_none())
-                        && self.completion.apply_at(value, next, |_| suggestions)
-                    {
-                        return Next::Stay;
-                    }
+                    let reverse = key.code == KeyCode::BackTab;
+                    let next = if self.completion.active(value).is_none() {
+                        suggestions
+                            .iter()
+                            .position(|candidate| candidate.value == *value)
+                            .map(|index| crate::cycle_index(index, reverse, suggestions.len()))
+                    } else {
+                        None
+                    };
+                    self.completion
+                        .apply_at(value, next, reverse, |_| suggestions);
                 }
+                return Next::Stay;
             }
             self.completion.reset();
             match key.code {
-                KeyCode::Down | KeyCode::Tab => form.field = step(form.field, 1, length),
-                KeyCode::Up | KeyCode::BackTab => form.field = step(form.field, -1, length),
+                KeyCode::Down => form.field = step(form.field, 1, length),
+                KeyCode::Up => form.field = step(form.field, -1, length),
                 KeyCode::Left => cycle(form, scope, scopes, -1),
                 KeyCode::Right => cycle(form, scope, scopes, 1),
                 KeyCode::Backspace => {
@@ -269,12 +269,17 @@ impl Wizard {
         if key.code == KeyCode::Backspace {
             return self.back();
         }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.cursor =
+                crate::cycle_index(self.cursor, key.code == KeyCode::BackTab, self.item_count());
+            return Next::Stay;
+        }
         let columns = hits.columns.max(1) as i32;
         let delta = match key.code {
             KeyCode::Down => columns,
             KeyCode::Up => -columns,
-            KeyCode::Right | KeyCode::Tab => 1,
-            KeyCode::Left | KeyCode::BackTab => -1,
+            KeyCode::Right => 1,
+            KeyCode::Left => -1,
             _ => 0,
         };
         self.cursor = step(self.cursor, delta, self.item_count());
@@ -632,7 +637,7 @@ pub(super) fn render(
     };
     let hint = if matches!(wizard.stage, Stage::Options(_)) {
         Some(Line::styled(
-            "Tab cycles suggestions · ↑ / ↓ changes field",
+            "Tab / Shift+Tab cycle suggestions · ↑↓ change field",
             theme::MUTED,
         ))
     } else {

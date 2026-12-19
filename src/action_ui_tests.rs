@@ -288,3 +288,43 @@ fn partial_interface_and_namespace_values_complete_with_tab() {
     let choices = form_suggestions(&form, scope, &[scope], false);
     assert_eq!(choices[0].value, "br-lab");
 }
+
+#[test]
+fn tabs_wrap_suggestions_without_moving_between_form_fields() {
+    let snapshot = model::demo();
+    let scope = &snapshot.scopes[0];
+    let mut form = Form::new(Action::CreateVeth, scope, "");
+    form.field = 1;
+    let mut wizard = Wizard::new(Verb::Create);
+    wizard.stage = Stage::Options(form);
+    for (key, expected) in [
+        (KeyCode::Tab, "blue"),
+        (KeyCode::BackTab, "current"),
+        (KeyCode::BackTab, "orange"),
+        (KeyCode::Tab, "current"),
+    ] {
+        wizard.key(
+            KeyEvent::from(key),
+            &HitAreas::default(),
+            scope,
+            &snapshot.scopes,
+            "",
+        );
+        let Stage::Options(form) = &wizard.stage else {
+            panic!("expected form")
+        };
+        assert_eq!(form.field, 1);
+        assert_eq!(form.values[1], expected);
+    }
+    wizard.key(
+        KeyEvent::from(KeyCode::Down),
+        &HitAreas::default(),
+        scope,
+        &snapshot.scopes,
+        "",
+    );
+    let Stage::Options(form) = &wizard.stage else {
+        panic!("expected form")
+    };
+    assert_eq!(form.field, 2);
+}
