@@ -21,8 +21,6 @@ use std::{
     },
 };
 
-const PATH: &str = "/var/lib/vis-virt-net/packet-history.jsonl";
-const LEGACY_PATH: &str = "/var/lib/vis-virt-net/packet-journal.jsonl";
 const SORT_RUN_RECORDS: usize = 65_536;
 static NEXT_SCRATCH_FILE: AtomicU64 = AtomicU64::new(0);
 type Namespace = (String, bool);
@@ -111,12 +109,14 @@ pub(super) struct Recording {
 impl Default for Recording {
     fn default() -> Self {
         let (tx, rx) = mpsc::sync_channel(256);
+        let history = crate::state_dir().join("packet-history.jsonl");
+        let legacy = crate::state_dir().join("packet-journal.jsonl");
         Self {
             file: None,
-            path: if !Path::new(PATH).exists() && Path::new(LEGACY_PATH).exists() {
-                LEGACY_PATH.into()
+            path: if !history.exists() && legacy.exists() {
+                legacy
             } else {
-                PATH.into()
+                history
             },
             enabled: false,
             size: 0,
@@ -538,7 +538,7 @@ fn scratch_file() -> io::Result<File> {
     }
     for _ in 0..8 {
         let id = NEXT_SCRATCH_FILE.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("vis-virt-net-sort-{}-{id}", std::process::id()));
+        let path = dir.join(format!("netvirt-sort-{}-{id}", std::process::id()));
         match OpenOptions::new()
             .read(true)
             .write(true)
@@ -693,7 +693,7 @@ mod tests {
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!(
-            "vis-virt-net-recording-{}-{}",
+            "netvirt-recording-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

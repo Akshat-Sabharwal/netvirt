@@ -37,7 +37,11 @@ use std::{
     collections::HashSet,
     env, io,
     os::unix::process::CommandExt,
-    sync::mpsc::{self, Receiver, Sender},
+    path::Path,
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -46,6 +50,19 @@ use watch::NetworkWatch;
 use workspace::{Axis, Dock, Preset, View, Workspace};
 
 const PACKET_CACHE_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+
+fn state_dir() -> &'static Path {
+    static DIRECTORY: OnceLock<&'static Path> = OnceLock::new();
+    DIRECTORY.get_or_init(|| {
+        let current = Path::new("/var/lib/netvirt");
+        let legacy = Path::new("/var/lib/vis-virt-net");
+        if !current.exists() && legacy.exists() {
+            legacy
+        } else {
+            current
+        }
+    })
+}
 
 enum Done {
     Snapshot(Snapshot),
@@ -2882,11 +2899,11 @@ fn main() -> io::Result<()> {
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--help" | "-h" => {
-                println!("vis-virt-net [--sudo] [--namespace NAME] [--demo] [--snapshot] [--no-recording]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n  --no-recording      start with automatic packet logging paused\n  --version         print the installed version\n\nRoot privileges are required.");
+                println!("netvirt [--sudo] [--namespace NAME] [--demo] [--snapshot] [--no-recording]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n  --no-recording      start with automatic packet logging paused\n  --version         print the installed version\n\nRoot privileges are required.");
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("vis-virt-net {}", env!("CARGO_PKG_VERSION"));
+                println!("netvirt {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--demo" => demo = true,
@@ -2910,7 +2927,7 @@ fn main() -> io::Result<()> {
         if !sudo {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "vis-virt-net requires root privileges. Run with sudo or pass --sudo.",
+                "netvirt requires root privileges. Run with sudo or pass --sudo.",
             ));
         }
         let mut command = privilege::sudo()?;
@@ -2963,7 +2980,7 @@ fn main() -> io::Result<()> {
     }
     app.refresh(true);
     if !demo {
-        app.folders = namespaces::Folders::persistent("/var/lib/vis-virt-net/groups");
+        app.folders = namespaces::Folders::persistent(state_dir().join("groups"));
         if let Err(error) = app.folders.refresh() {
             app.status = format!("Could not load namespace groups: {error}");
         }

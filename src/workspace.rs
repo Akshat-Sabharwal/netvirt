@@ -8,7 +8,6 @@ use std::{
 };
 
 const SCALE: u32 = 10_000;
-const PATH: &str = "/var/lib/vis-virt-net/layout.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -492,7 +491,7 @@ impl SavedLayout {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        self.write(Path::new(PATH))
+        self.write(&crate::state_dir().join("layout.json"))
     }
 }
 
@@ -566,7 +565,7 @@ struct Band {
 
 impl Workspace {
     pub fn load() -> io::Result<Self> {
-        let saved = SavedLayout::read(Path::new(PATH))?;
+        let saved = SavedLayout::read(&crate::state_dir().join("layout.json"))?;
         Ok(Self {
             views: saved.views,
             tree: saved.tree,
@@ -1018,7 +1017,7 @@ mod tests {
         workspace.apply_preset(Preset::Grid);
         let layout = workspace.saved();
         let path = std::env::temp_dir().join(format!(
-            "vis-virt-net-layout-{}-{}.json",
+            "netvirt-layout-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -74,8 +74,6 @@ const ORIGINAL: [Color; ROLE_NAMES.len()] = [
     LINK_UP,
     LINK_DOWN,
 ];
-const PATH: &str = "/var/lib/vis-virt-net/theme.json";
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Palette {
@@ -135,12 +133,12 @@ impl Palette {
         }
     }
     pub fn load() -> std::io::Result<Self> {
-        let data = std::fs::read(PATH)?;
+        let data = std::fs::read(crate::state_dir().join("theme.json"))?;
         serde_json::from_slice(&data).map_err(std::io::Error::other)
     }
     pub fn save(&self) -> std::io::Result<()> {
-        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
-        let path = Path::new(PATH);
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+        let path = crate::state_dir().join("theme.json");
         let directory = path.parent().expect("theme path has a parent");
         fs::create_dir_all(directory)?;
         let temporary = directory.join(format!(".theme-{}.tmp", std::process::id()));

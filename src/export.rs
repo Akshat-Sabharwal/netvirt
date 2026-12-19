@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn saves_json_without_overwriting() {
         let path = std::env::temp_dir().join(format!(
-            "vis-virt-net-export-{}-{}.json",
+            "netvirt-export-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

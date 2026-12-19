@@ -251,6 +251,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "netvirt"
+version = "0.2.1"
+dependencies = [
+ "crossterm",
+ "libc",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "shell-words",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -534,18 +546,6 @@ name = "unicode-width"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fc81956842c57dac11422a97c3b8195a1ff727f06e85c84ed2e8aa277c9a0fd"
-
-[[package]]
-name = "vis-virt-net"
-version = "0.2.0"
-dependencies = [
- "crossterm",
- "libc",
- "ratatui",
- "serde",
- "serde_json",
- "shell-words",
-]
 
 [[package]]
 name = "wasi"

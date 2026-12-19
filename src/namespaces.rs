@@ -6,8 +6,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const HOSTS: &str = "/var/lib/vis-virt-net/hosts";
-
 // Bind the presentation to a particular namespace, even if its name is reused.
 pub(super) fn host_identity(name: &str) -> io::Result<String> {
     validate_folder(name).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -25,7 +23,7 @@ pub(super) fn host_identity(name: &str) -> io::Result<String> {
 
 pub(super) fn is_host(name: &str) -> bool {
     validate_folder(name).is_ok()
-        && fs::read_to_string(Path::new(HOSTS).join(name))
+        && fs::read_to_string(crate::state_dir().join("hosts").join(name))
             .is_ok_and(|saved| host_identity(name).is_ok_and(|identity| saved == identity))
 }
 
@@ -35,8 +33,9 @@ pub(super) fn save_host(name: &str, identity: &str) -> io::Result<()> {
             "The network namespace changed during host creation",
         ));
     }
-    fs::create_dir_all(HOSTS)?;
-    fs::write(Path::new(HOSTS).join(name), identity)
+    let hosts = crate::state_dir().join("hosts");
+    fs::create_dir_all(&hosts)?;
+    fs::write(hosts.join(name), identity)
 }
 
 #[derive(Default)]
@@ -242,7 +241,7 @@ mod tests {
     #[test]
     fn group_markers_survive_reopening_and_removal_leaves_other_markers() {
         let dir = std::env::temp_dir().join(format!(
-            "vvn-groups-{}-{}",
+            "netvirt-groups-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

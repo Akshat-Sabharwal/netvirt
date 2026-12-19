@@ -1,4 +1,4 @@
-# vis-virt-net
+# netvirt
 
 A Linux terminal workspace for viewing and managing network namespaces, interfaces, routes, and packet captures.
 
@@ -7,8 +7,9 @@ A Linux terminal workspace for viewing and managing network namespaces, interfac
 Download the archive for your architecture from [Releases](https://github.com/Akshat-Sabharwal/netvirt/releases), extract it, and run:
 
 ```sh
-tar -xzf vis-virt-net-linux-<architecture>.tar.gz
-sudo ./vis-virt-net
+tar -xzf "netvirt-linux-$(uname -m).tar.gz"
+sudo install -m 0755 netvirt /usr/local/bin/netvirt
+sudo netvirt
 ```
 
 Requires Linux and `iproute2`. Install `ping` for connectivity checks and `tcpdump` for packet capture. The application requires root privileges. Use `--demo` for the demo, `--snapshot` for an inventory snapshot, or `--namespace NAME` to select a namespace.
@@ -35,4 +36,4 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-Packet history and workspace settings are stored in `/var/lib/vis-virt-net`. Packet captures may contain sensitive data.
+Packet history and workspace settings are stored in `/var/lib/netvirt`. Existing installations can continue using their data directory at `/var/lib/vis-virt-net`. Packet captures may contain sensitive data.

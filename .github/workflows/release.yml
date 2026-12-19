@@ -20,11 +20,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: tar czf vis-virt-net-linux-${{ matrix.arch }}.tar.gz -C target/release vis-virt-net
+      - run: tar czf netvirt-linux-${{ matrix.arch }}.tar.gz -C target/release netvirt
       - uses: actions/upload-artifact@v4
         with:
-          name: vis-virt-net-linux-${{ matrix.arch }}
-          path: vis-virt-net-linux-${{ matrix.arch }}.tar.gz
+          name: netvirt-linux-${{ matrix.arch }}
+          path: netvirt-linux-${{ matrix.arch }}.tar.gz
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build

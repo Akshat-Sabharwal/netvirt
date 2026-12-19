@@ -75,14 +75,14 @@ def virtual_hosts(container):
         return checked("docker", "exec", container, *args)
 
     def inventory():
-        return json.loads(host("/vis-virt-net", "--snapshot"))
+        return json.loads(host("/netvirt", "--snapshot"))
 
     def scope(name):
         return next(item for item in inventory()["scopes"] if item["name"] == name)
 
-    with TemporaryDirectory(prefix="vis-virt-net-hosts-") as folder:
+    with TemporaryDirectory(prefix="netvirt-hosts-") as folder:
         terminal = Terminal(Path(folder) / "terminal.sock", ["docker", "exec", "-it", container,
-                                                              "/vis-virt-net", "--no-recording"])
+                                                              "/netvirt", "--no-recording"])
         try:
             terminal.expect("Inventory updated")
             for name in ("pc1", "pc2"):
@@ -109,7 +109,7 @@ def virtual_hosts(container):
             terminal.close()
 
         restored = Terminal(Path(folder) / "restored.sock", ["docker", "exec", "-it", container,
-                                                              "/vis-virt-net", "--no-recording", "--namespace", "pc1"])
+                                                              "/netvirt", "--no-recording", "--namespace", "pc1"])
         try:
             restored.expect("Host  pc1", "Virtual host", "eth0")
             restored.keys("d")
@@ -140,28 +140,28 @@ def workspace(container):
 
     for name in ("current", "@current"):
         ip("netns", "add", name)
-    snapshot = json.loads(host("/vis-virt-net", "--snapshot"))
+    snapshot = json.loads(host("/netvirt", "--snapshot"))
     assert snapshot["scopes"][0]["name"] == "@@current" and snapshot["scopes"][0]["current"]
     for name in ("current", "@current"):
         ip("netns", "delete", name)
     print("PASS named namespace handles cannot shadow the process namespace")
 
-    with TemporaryDirectory(prefix="vis-virt-net-live-") as folder:
-        terminal = Terminal(Path(folder) / "terminal.sock", ["docker", "exec", "-it", container, "/vis-virt-net"])
+    with TemporaryDirectory(prefix="netvirt-live-") as folder:
+        terminal = Terminal(Path(folder) / "terminal.sock", ["docker", "exec", "-it", container, "/netvirt"])
         try:
             terminal.expect("ROOT", "Namespace  current", "Inventory updated")
             terminal.keys("C", "2")
             terminal.expect("Config / Theme", "#FFBE50")
             terminal.escape()
-            palette = json.loads(host("cat", "/var/lib/vis-virt-net/theme.json"))
+            palette = json.loads(host("cat", "/var/lib/netvirt/theme.json"))
             assert palette["colors"][0] == [255, 190, 80]
 
-            export_path = "/tmp/vis-virt-net-live.json"
+            export_path = "/tmp/netvirt-live.json"
             terminal.keys("F7", "F4", "Down", "Down", "C-u")
             terminal.text(export_path)
             terminal.expect("Traffic / Export", "Global inventory")
             terminal.keys("Enter")
-            terminal.expect("Exported to /tmp/vis-virt-net-live.json", absent=("Traffic / Export",))
+            terminal.expect("Exported to /tmp/netvirt-live.json", absent=("Traffic / Export",))
             document = json.loads(host("cat", export_path))
             assert document["inventory"]["scopes"][0]["current"]
             terminal.keys("X")
@@ -264,7 +264,7 @@ def workspace(container):
             ip("-n", "beta", "link", "add", "name", "port-test", "type", "dummy")
             ip("-n", "beta", "link", "set", "port-test", "master", "br-test")
             ip("-n", "beta", "link", "add", "name", "inner0", "type", "veth", "peer", "name", "inner1")
-            snapshot = json.loads(host("/vis-virt-net", "--snapshot"))
+            snapshot = json.loads(host("/netvirt", "--snapshot"))
             edges = {(edge["kind"], edge["a_scope"], edge["a"], edge["b_scope"], edge["b"]) for edge in snapshot["edges"]}
             assert ("veth", "alpha", "a0", "beta", "b0") in edges
             assert ("bridge", "beta", "port-test", "beta", "br-test") in edges
@@ -302,7 +302,7 @@ def workspace(container):
                     terminal.keys("Tab")
                 terminal.expect("observed=beta/b0 type=ICMP direction=out")
                 terminal.keys("Enter", "F4", "C-u")
-                history_export = "/tmp/vis-virt-net-history.json"
+                history_export = "/tmp/netvirt-history.json"
                 terminal.text(history_export)
                 terminal.keys("Enter")
                 terminal.expect(f"Exported to {history_export}")
@@ -312,9 +312,9 @@ def workspace(container):
                 assert len(history["packets"]) >= 3
                 assert all(p["link_type"] == 276 and p["observed"] == {"namespace": "beta", "interface": "b0"}
                            and p["direction"] == "out" for p in history["packets"])
-                persisted = host("cat", "/var/lib/vis-virt-net/packet-history.jsonl")
+                persisted = host("cat", "/var/lib/netvirt/packet-history.jsonl")
                 assert any(p["observed"]["namespace"] == "beta" for p in map(json.loads, persisted.splitlines()))
-                archive = "/tmp/vis-virt-net-archive.jsonl"
+                archive = "/tmp/netvirt-archive.jsonl"
                 terminal.keys("F4", "Down", "C-u")
                 terminal.text(archive)
                 terminal.keys("Enter")
@@ -336,7 +336,7 @@ def workspace(container):
                 terminal.keys("Tab")
                 terminal.expect("Bytes 0–", "000000")
                 terminal.keys("Enter", "F4", "C-u")
-                packets_path = "/tmp/vis-virt-net-packets.json"
+                packets_path = "/tmp/netvirt-packets.json"
                 terminal.text(packets_path)
                 terminal.keys("Enter")
                 terminal.expect(f"Exported to {packets_path}")
@@ -458,14 +458,14 @@ def workspace(container):
             terminal.keys("Enter")
             terminal.expect("Created namespace group lab.empty", absent=(" Actions  · ",))
             terminal.expect("Group lab.empty", "No descendant namespaces", absent=("╭ alpha", "╭ empty "))
-            host("test", "-f", "/var/lib/vis-virt-net/groups/lab.empty")
+            host("test", "-f", "/var/lib/netvirt/groups/lab.empty")
             assert "lab.empty" not in ip("netns", "list")
             terminal.click("[All]")
             action(("d", "Remove"), 0, 1, "Remove namespace group")
             terminal.text("lab.empty")
             terminal.keys("Enter")
             terminal.expect("Removed namespace group lab.empty", absent=(" Actions  · ",))
-            host("test", "!", "-e", "/var/lib/vis-virt-net/groups/lab.empty")
+            host("test", "!", "-e", "/var/lib/netvirt/groups/lab.empty")
             print("PASS inline directory-only group creation and removal")
 
             terminal.click("Inspector ▾")
@@ -598,9 +598,9 @@ def workspace(container):
         finally:
             terminal.close()
 
-        saved = json.loads(host("cat", "/var/lib/vis-virt-net/layout.json"))
+        saved = json.loads(host("cat", "/var/lib/netvirt/layout.json"))
         assert set(saved["views"]) == {"explorer", "inspector"}
-        restored = Terminal(Path(folder) / "restore.sock", ["docker", "exec", "-it", container, "/vis-virt-net", "--no-recording"])
+        restored = Terminal(Path(folder) / "restore.sock", ["docker", "exec", "-it", container, "/netvirt", "--no-recording"])
         try:
             restored.expect("Network Explorer ▾", "Inspector ▾", absent=("Topology ▾",))
             restored.tmux("resize-window", "-t", "test", "-x", "34", "-y", "16")
@@ -616,8 +616,8 @@ def workspace(container):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", default="vis-virt-net-test", help="Docker image with iproute2 and ping installed")
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/vis-virt-net"))
+    parser.add_argument("--image", default="netvirt-test", help="Docker image with iproute2 and ping installed")
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/netvirt"))
     parser.add_argument("--tools", type=Path, help="optional read-only directory with ip, ping and their libraries")
     args = parser.parse_args()
     options = []
@@ -628,7 +628,7 @@ def main():
         "docker", "run", "--rm", "-d", "--network", "none",
         "--cap-add", "NET_ADMIN", "--cap-add", "SYS_ADMIN",
         "--security-opt", "apparmor=unconfined",
-        "--mount", f"type=bind,source={args.binary.resolve(strict=True)},target=/vis-virt-net,readonly",
+        "--mount", f"type=bind,source={args.binary.resolve(strict=True)},target=/netvirt,readonly",
         *options, "--entrypoint", "/bin/sleep", args.image, "300",
     ).strip()
     try:

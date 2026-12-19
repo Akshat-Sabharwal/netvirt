@@ -84,12 +84,8 @@ fn json_read_uses_stdout_only_and_requires_an_array() {
 fn runner_reports_empty_commands_and_missing_executables() {
     let timeout = Duration::from_secs(2);
     assert_eq!(run(&[], timeout).unwrap_err(), "Empty command");
-    let error = run(
-        &["/vis-virt-net-test-nonexistent-executable".into()],
-        timeout,
-    )
-    .unwrap_err();
-    assert!(error.contains("vis-virt-net-test-nonexistent-executable"));
+    let error = run(&["/netvirt-test-nonexistent-executable".into()], timeout).unwrap_err();
+    assert!(error.contains("netvirt-test-nonexistent-executable"));
     assert!(error.contains("No such file"));
 }
 

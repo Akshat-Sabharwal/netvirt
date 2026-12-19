@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-const BINARY: &str = env!("CARGO_BIN_EXE_vis-virt-net");
+const BINARY: &str = env!("CARGO_BIN_EXE_netvirt");
 // A concurrent fork can briefly hold a copied executable open for writing.
 static EXECUTABLES: Mutex<()> = Mutex::new(());
 
@@ -20,14 +20,14 @@ impl Sandbox {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let counter = NEXT.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("vis-virt-net-cli-{}-{counter}", std::process::id()));
+            std::env::temp_dir().join(format!("netvirt-cli-{}-{counter}", std::process::id()));
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         Self(path)
     }
 
     fn stage_binary(&self) -> PathBuf {
-        let path = self.0.join("vis-virt-net");
+        let path = self.0.join("netvirt");
         let _guard = EXECUTABLES.lock().unwrap();
         fs::copy(BINARY, &path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -88,7 +88,7 @@ fn version_reports_the_package_version_without_elevated_privileges() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        concat!("vis-virt-net ", env!("CARGO_PKG_VERSION"))
+        concat!("netvirt ", env!("CARGO_PKG_VERSION"))
     );
 }
 
