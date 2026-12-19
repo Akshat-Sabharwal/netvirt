@@ -114,10 +114,7 @@ pub(super) fn document(app: &crate::App, choice: u8) -> serde_json::Value {
     let scoped = choice != 0;
     let focus = match (&app.canvas_focus, scoped) {
         (_, false) => CanvasFocus::Overview,
-        (CanvasFocus::Overview, true) => CanvasFocus::Namespace {
-            name: app.scope().name.clone(),
-            process: app.scope().current,
-        },
+        (CanvasFocus::Overview, true) => app.namespace_focus(app.ns),
         (focus, true) => focus.clone(),
     };
     let scopes: Vec<_> = app
@@ -157,7 +154,7 @@ pub(super) fn document(app: &crate::App, choice: u8) -> serde_json::Value {
                 name: root,
                 process: false,
             } => *name == root || crate::namespaces::is_child(name, root),
-            CanvasFocus::Namespace { process: true, .. } => false,
+            CanvasFocus::Namespace { process: true, .. } | CanvasFocus::Host(_) => false,
         })
         .collect();
     json!({
@@ -182,9 +179,12 @@ fn selected_object(app: &crate::App) -> serde_json::Value {
     }
     let scope = app.scope();
     match &app.selected {
-        Node::Namespace => json!({"type":"namespace", "data": app.scope()}),
+        Node::Namespace => {
+            json!({"type":if app.scope().host {"host"} else {"namespace"}, "data": app.scope()})
+        }
         Node::OtherNamespace(name) => {
-            json!({"type":"namespace", "data": app.snapshot.scopes.iter().find(|s| s.name == *name)})
+            let scope = app.snapshot.scopes.iter().find(|s| s.name == *name);
+            json!({"type":if scope.is_some_and(|s| s.host) {"host"} else {"namespace"}, "data": scope})
         }
         Node::NamespaceGroup(name) => json!({"type":"namespace_group", "name": name}),
         Node::Link(name) => {

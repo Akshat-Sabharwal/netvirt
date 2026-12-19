@@ -1,4 +1,7 @@
-use crate::model::{self, Scope, Snapshot};
+use crate::{
+    model::{self, Scope, Snapshot},
+    namespaces,
+};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -151,6 +154,44 @@ pub fn run(args: &[String], timeout: Duration) -> Result<String, String> {
     Ok(result)
 }
 
+pub fn create_host(args: &[String], timeout: Duration) -> Result<String, String> {
+    let name = args.last().ok_or("Host name is required")?;
+    namespaces::validate_folder(name)?;
+    let mut output = run(args, timeout)?;
+    let identity = namespaces::host_identity(name)
+        .map_err(|error| format!("Could not identify host {name}: {error}"))?;
+    let scope = Scope {
+        name: name.clone(),
+        ..Scope::default()
+    };
+    let setup = scoped(&scope, &["link", "set", "dev", "lo", "up"]);
+    let result = run(&setup, timeout).and_then(|text| {
+        namespaces::save_host(name, &identity)
+            .map_err(|error| format!("Could not save host {name}: {error}"))?;
+        Ok(text)
+    });
+    match result {
+        Ok(text) => {
+            output.push_str(&format!(
+                "\n$ {}\n{text}\nCreated host {name}",
+                shell_words::join(&setup)
+            ));
+            Ok(output)
+        }
+        Err(error) => {
+            if namespaces::host_identity(name).is_ok_and(|current| current == identity) {
+                let cleanup = vec!["ip".into(), "netns".into(), "delete".into(), name.clone()];
+                if let Err(cleanup_error) = run(&cleanup, timeout) {
+                    return Err(format!(
+                        "{error}\nCould not remove incomplete host: {cleanup_error}"
+                    ));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 pub fn scoped(scope: &Scope, args: &[&str]) -> Vec<String> {
     let mut command = vec!["ip".into()];
     if !scope.current {
@@ -200,6 +241,7 @@ pub fn inventory() -> Snapshot {
     };
     result.scopes.push(current);
     result.scopes.extend(names.into_iter().map(|name| Scope {
+        host: namespaces::is_host(&name),
         name,
         ..Scope::default()
     }));

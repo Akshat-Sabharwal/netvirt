@@ -30,6 +30,7 @@ type Namespace = (String, bool);
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Component {
     Namespace { name: String, process: bool },
+    Host(String),
     Group(String),
     Interfaces(Vec<Endpoint>),
 }
@@ -37,7 +38,7 @@ pub(super) enum Component {
 impl Component {
     pub fn label(&self) -> String {
         match self {
-            Self::Namespace { name, .. } | Self::Group(name) => name.clone(),
+            Self::Namespace { name, .. } | Self::Group(name) | Self::Host(name) => name.clone(),
             Self::Interfaces(ends) => ends
                 .iter()
                 .map(|end| format!("{}/{}", end.namespace, end.interface))
@@ -57,6 +58,9 @@ impl Component {
             Self::Group(root) => {
                 !packet.observed_process_namespace
                     && namespaces::is_child(&packet.observed.namespace, root)
+            }
+            Self::Host(name) => {
+                !packet.observed_process_namespace && packet.observed.namespace == *name
             }
             Self::Interfaces(ends) => ends.contains(&packet.observed),
         }
@@ -190,7 +194,11 @@ impl Recording {
 
     pub fn scope_label(&self) -> &str {
         match self.view.as_ref().map(|view| &view.scope) {
-            Some(CanvasFocus::Namespace { name, .. } | CanvasFocus::Group(name)) => name,
+            Some(
+                CanvasFocus::Namespace { name, .. }
+                | CanvasFocus::Group(name)
+                | CanvasFocus::Host(name),
+            ) => name,
             _ => "All",
         }
     }
@@ -604,6 +612,7 @@ fn matches_scope(focus: &CanvasFocus, packet: &Packet) -> bool {
     match focus {
         CanvasFocus::Overview => true,
         CanvasFocus::Group(root) => !process && namespaces::is_child(name, root),
+        CanvasFocus::Host(root) => !process && root == name,
         CanvasFocus::Namespace { process: true, .. } => process,
         CanvasFocus::Namespace {
             name: root,

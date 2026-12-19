@@ -6,7 +6,7 @@ struct Fixture {
     app: App,
     results: Sender<Done>,
     refreshes: Receiver<()>,
-    commands: Receiver<Vec<String>>,
+    commands: Receiver<CommandJob>,
 }
 
 impl Fixture {
@@ -151,7 +151,7 @@ fn canvas_zoom_changes_spacing_keeps_click_targets_and_fits_the_full_demo() {
         MouseButton::Left,
     );
     let fitted = frame(&mut fixture.app, 80, 24).join("\n");
-    for label in ["╭ current", "╭ blue", "╭ orange"] {
+    for label in ["╭ current", "╭ blue", "╔ ▣ orange"] {
         assert!(fitted.contains(label), "Missing {label:?}\n{fitted}");
     }
     let canvas = fixture.app.hit.canvas;
@@ -344,7 +344,7 @@ fn topology_scope_picker_includes_descendant_stacks_and_pins_the_parent() {
     }
     assert!(
         !screen.contains("╭ current")
-            && !screen.contains("╭ orange")
+            && !screen.contains("╔ ▣ orange")
             && !screen.contains("veth-host")
             && !screen.contains("parent0")
             && !screen.contains("╭ lab")
@@ -372,7 +372,7 @@ fn topology_scope_picker_includes_descendant_stacks_and_pins_the_parent() {
     );
     assert!(frame(&mut fixture.app, 160, 45)
         .join("\n")
-        .contains("╭ orange"));
+        .contains("╔ ▣ orange"));
 }
 
 #[test]
@@ -417,7 +417,7 @@ fn blank_canvas_exposes_child_endpoints_and_the_chosen_namespace_runs_the_action
     assert!(preview.contains("ip -n lab.orange address add 192.0.2.33/24 dev veth0"));
     fixture.key(KeyCode::Enter);
     assert_eq!(
-        fixture.commands.try_recv().unwrap(),
+        fixture.commands.try_recv().unwrap().args,
         [
             "ip",
             "-n",
@@ -478,7 +478,7 @@ fn namespace_group_creation_runs_locally_and_prefills_a_child_name() {
     fixture.type_text("router");
     fixture.key(KeyCode::Enter);
     assert_eq!(
-        fixture.commands.try_recv().unwrap(),
+        fixture.commands.try_recv().unwrap().args,
         ["ip", "netns", "add", "lab.empty.router"]
     );
 }
@@ -751,7 +751,7 @@ fn traffic_scope_follows_topology_until_overridden_in_its_pane() {
     fixture.key(KeyCode::Char(' '));
     fixture.key(KeyCode::Enter);
     assert!(
-        matches!(fixture.app.recording_scope(), CanvasFocus::Namespace { ref name, .. } if name == "orange")
+        matches!(fixture.app.recording_scope(), CanvasFocus::Host(ref name) if name == "orange")
     );
     assert!(
         matches!(fixture.app.canvas_focus, CanvasFocus::Namespace { ref name, .. } if name == "blue")
@@ -982,7 +982,7 @@ fn canvas_clicks_inspect_remote_interfaces_and_connections() {
         "Topology ▾",
         "╭ current",
         "╭ blue",
-        "╭ orange",
+        "╔ ▣ orange",
         "─ veth",
         "┄ bridge",
         "◆──",
@@ -1282,6 +1282,38 @@ fn guided_creation_waits_for_fresh_inventory_and_keeps_the_workspace_open() {
 }
 
 #[test]
+fn host_wizard_creates_a_device_and_host_focus_does_not_include_child_namespaces() {
+    let mut fixture = Fixture::new();
+    fixture.key(KeyCode::Char('c'));
+    let menu = frame(&mut fixture.app, 160, 45);
+    click(&mut fixture.app, position(&menu, "Host"), MouseButton::Left);
+    fixture.key(KeyCode::Enter);
+    fixture.type_text("pc1");
+    fixture.key(KeyCode::Enter);
+    let job = fixture.commands.try_recv().unwrap();
+    assert!(job.create_host);
+    assert_eq!(job.args, ["ip", "netns", "add", "pc1"]);
+    fixture.deliver(Done::Output(
+        "created".into(),
+        true,
+        Some(NamespaceChange::Created("pc1".into())),
+    ));
+    let mut updated = model::demo();
+    let mut host = scope("pc1");
+    host.host = true;
+    updated.scopes.extend([host.clone(), scope("pc1.child")]);
+    fixture.deliver(Done::Snapshot(updated));
+    assert_eq!(fixture.app.scope().name, "pc1");
+    fixture.app.focus_selection();
+    assert_eq!(fixture.app.canvas_focus, CanvasFocus::Host("pc1".into()));
+    assert!(fixture.app.canvas_focus.contains(&host));
+    assert!(!fixture.app.canvas_focus.contains(&scope("pc1.child")));
+    let screen = frame(&mut fixture.app, 160, 45).join("\n");
+    assert!(screen.contains("╔ ▣ pc1"));
+    assert!(screen.contains("Virtual host"));
+}
+
+#[test]
 fn failed_guided_actions_leave_the_workspace_and_output_available() {
     let mut fixture = Fixture::new();
     fixture.app.select_scope(1, None);
@@ -1409,7 +1441,7 @@ fn command_button_submits_the_resolved_namespace_argv_only_on_left_click() {
     assert!(fixture.commands.try_recv().is_err());
     click(&mut fixture.app, run, MouseButton::Left);
     assert_eq!(
-        fixture.commands.try_recv().unwrap(),
+        fixture.commands.try_recv().unwrap().args,
         ["ip", "-n", "blue", "-j", "link", "show"]
     );
     assert!(fixture.commands.try_recv().is_err());
@@ -1436,7 +1468,7 @@ fn wizard_preview_and_single_press_execute_match_at_narrow_width() {
     assert!(ready.contains("[ Run · Enter ]"));
     fixture.key(KeyCode::Enter);
     assert_eq!(
-        fixture.commands.try_recv().unwrap(),
+        fixture.commands.try_recv().unwrap().args,
         ["ip", "netns", "add", "router"]
     );
     assert!(matches!(fixture.app.mode, Mode::Normal));

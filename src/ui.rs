@@ -816,6 +816,7 @@ fn canvas_toolbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             CanvasFocus::Namespace { .. } => app
                 .canvas_scope_name()
                 .map(|name| Line::styled(format!("Scope {name}"), theme::FOCUSED)),
+            CanvasFocus::Host(name) => Some(Line::styled(format!("Host {name}"), theme::FOCUSED)),
             CanvasFocus::Group(name) => Some(Line::styled(format!("Group {name}"), theme::FOCUSED)),
         },
     };
@@ -1174,7 +1175,9 @@ fn navbar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else {
         name
     };
-    let namespace = if short {
+    let namespace = if app.scope().host {
+        format!(" Host  {scope} ▾ ")
+    } else if short {
         format!(" NS {scope} ▾ ")
     } else {
         format!(" Namespace  {scope}  ({}) ▾ ", app.snapshot.scopes.len())
@@ -1280,7 +1283,18 @@ fn pane_picker(
 }
 
 fn namespace_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
-    let mut entries = vec![(None, "All namespaces".to_string(), 0, false)];
+    let hosts = app.snapshot.scopes.iter().any(|scope| scope.host);
+    let mut entries = vec![(
+        None,
+        if hosts {
+            "All namespaces & hosts"
+        } else {
+            "All namespaces"
+        }
+        .to_string(),
+        0,
+        false,
+    )];
     for group in crate::namespaces::hierarchy(&app.snapshot.scopes, &app.folders.names) {
         group.visit(0, &mut |entry, depth| {
             entries.push((
@@ -1293,8 +1307,15 @@ fn namespace_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     }
     let height = (entries.len() + 2).min(24) as u16;
     let rect = dropdown(area, app.hit.namespace, 46, height);
-    let border = panel(" Network namespaces ", true)
-        .padding(Padding::horizontal(u16::from(rect.width >= 14)));
+    let border = panel(
+        if hosts {
+            " Network namespaces & hosts "
+        } else {
+            " Network namespaces "
+        },
+        true,
+    )
+    .padding(Padding::horizontal(u16::from(rect.width >= 14)));
     let rows = border.inner(rect);
     let choice = app.picker_choice();
     let selected = entries
@@ -1318,6 +1339,7 @@ fn namespace_picker(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         let flag = match scope {
             Some(scope) if scope.current => "  process",
             Some(scope) if !scope.available => "  inaccessible",
+            Some(scope) if scope.host => "  host",
             None if entry.is_some() => "  group",
             _ => "",
         };

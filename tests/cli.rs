@@ -83,6 +83,16 @@ fn help_explains_privilege_requirement_without_opening_a_terminal() {
 }
 
 #[test]
+fn version_reports_the_package_version_without_elevated_privileges() {
+    let output = process_output(Command::new(BINARY).arg("--version"));
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        concat!("vis-virt-net ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn unknown_cli_option_reports_an_error() {
     let output = process_output(Command::new(BINARY).arg("--missing-option"));
     assert!(!output.status.success());

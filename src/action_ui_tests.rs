@@ -66,6 +66,35 @@ fn repeated_enter_does_not_submit_a_configured_action() {
 }
 
 #[test]
+fn a_focused_host_can_create_a_port_connected_to_another_namespace() {
+    let snapshot = model::demo();
+    let host = &snapshot.scopes[2];
+    let mut wizard =
+        Wizard::new(Verb::Create).scoped(crate::CanvasFocus::Host(host.name.clone()), false);
+    wizard.stage = Stage::Options(Form::new(Action::CreateVeth, host, ""));
+    let Stage::Options(form) = &mut wizard.stage else {
+        unreachable!()
+    };
+    form.values[3] = "blue".into();
+    let Next::Run(args) = wizard.key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &HitAreas::default(),
+        host,
+        &snapshot.scopes,
+        "",
+    ) else {
+        panic!("Expected a veth command")
+    };
+    assert_eq!(
+        args,
+        [
+            "ip", "link", "add", "name", "eth0", "netns", "orange", "type", "veth", "peer", "name",
+            "veth-b", "netns", "blue"
+        ]
+    );
+}
+
+#[test]
 fn toggles_have_no_text_input_and_cycle_in_both_directions() {
     let snapshot = model::demo();
     let scope = &snapshot.scopes[0];

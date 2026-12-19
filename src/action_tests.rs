@@ -353,7 +353,7 @@ fn disappeared_targets_are_rejected_and_process_namespace_is_not_a_deletion_choi
         delete.choices(&demo.scopes[0], &demo.scopes),
         [
             ("blue".into(), "blue".into()),
-            ("orange".into(), "orange".into()),
+            ("orange".into(), "orange (host)".into()),
         ]
     );
 }

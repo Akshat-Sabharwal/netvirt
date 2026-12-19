@@ -52,9 +52,14 @@ enum Done {
     Output(String, bool, Option<NamespaceChange>),
 }
 
+struct CommandJob {
+    args: Vec<String>,
+    create_host: bool,
+}
+
 struct Worker {
     refresh: Sender<()>,
-    commands: Sender<Vec<String>>,
+    commands: Sender<CommandJob>,
     results: Receiver<Done>,
     threads: [thread::JoinHandle<()>; 2],
 }
@@ -62,7 +67,7 @@ struct Worker {
 impl Worker {
     fn start() -> Self {
         let (refresh, observations) = mpsc::channel();
-        let (commands, jobs) = mpsc::channel::<Vec<String>>();
+        let (commands, jobs) = mpsc::channel::<CommandJob>();
         let (done, results) = mpsc::channel();
 
         // Observe other terminals even while a command is running.
@@ -78,9 +83,14 @@ impl Worker {
             }
         });
         let runner = thread::spawn(move || {
-            while let Ok(args) = jobs.recv() {
+            while let Ok(CommandJob { args, create_host }) = jobs.recv() {
                 let shown = shell_words::join(&args);
-                let result = system::run(&args, Duration::from_secs(25));
+                let timeout = Duration::from_secs(25);
+                let result = if create_host {
+                    system::create_host(&args, timeout)
+                } else {
+                    system::run(&args, timeout)
+                };
                 let success = result.is_ok();
                 let change = success.then(|| system::namespace_change(&args)).flatten();
                 let text = match result {
@@ -159,7 +169,7 @@ impl CanvasFocus {
     fn name(&self) -> &str {
         match self {
             Self::Overview => "All",
-            Self::Group(name) | Self::Namespace { name, .. } => name,
+            Self::Group(name) | Self::Host(name) | Self::Namespace { name, .. } => name,
         }
     }
 
@@ -167,6 +177,7 @@ impl CanvasFocus {
         match self {
             Self::Overview => true,
             Self::Group(name) => !scope.current && namespaces::is_child(&scope.name, name),
+            Self::Host(name) => scope.host && !scope.current && scope.name == *name,
             Self::Namespace { name, process } => {
                 if *process {
                     scope.current && scope.name == *name
@@ -181,7 +192,7 @@ impl CanvasFocus {
     fn contains_group(&self, group: &str) -> bool {
         match self {
             Self::Overview => true,
-            Self::Namespace { process: true, .. } => false,
+            Self::Host(_) | Self::Namespace { process: true, .. } => false,
             Self::Namespace { name, .. } | Self::Group(name) => {
                 name == group || namespaces::is_child(group, name)
             }
@@ -256,6 +267,7 @@ enum CanvasFocus {
         name: String,
         process: bool,
     },
+    Host(String),
     Group(String),
 }
 
@@ -389,6 +401,10 @@ impl App {
     }
 
     fn execute(&mut self, args: Vec<String>) -> bool {
+        self.execute_job(args, false)
+    }
+
+    fn execute_job(&mut self, args: Vec<String>, create_host: bool) -> bool {
         if self.demo {
             self.toast("Demo mode · network commands are disabled");
             return false;
@@ -401,7 +417,11 @@ impl App {
         self.status = format!("Running: {command}");
         self.output = format!("$ {command}\nRunning…");
         self.scroll = 0;
-        self.busy = self.worker.commands.send(args).is_ok();
+        self.busy = self
+            .worker
+            .commands
+            .send(CommandJob { args, create_host })
+            .is_ok();
         if !self.busy {
             self.toast("Command worker unavailable");
         }
@@ -613,7 +633,12 @@ impl App {
             .iter()
             .position(|scope| !scope.current && scope.name == *name)
         {
-            self.status = format!("Selected namespace {name}");
+            let kind = if self.snapshot.scopes[index].host {
+                "host"
+            } else {
+                "namespace"
+            };
+            self.status = format!("Selected {kind} {name}");
             self.select_created = None;
             self.switch_after_change(index);
         }
@@ -902,13 +927,19 @@ impl App {
     }
 
     fn pinned_namespace(&self) -> Option<usize> {
-        let CanvasFocus::Namespace { name, process } = self.topology_focus() else {
-            return None;
-        };
-        self.snapshot
-            .scopes
-            .iter()
-            .position(|scope| scope.current == *process && (*process || scope.name == *name))
+        match self.topology_focus() {
+            CanvasFocus::Host(name) => self
+                .snapshot
+                .scopes
+                .iter()
+                .position(|scope| scope.host && scope.name == *name),
+            CanvasFocus::Namespace { name, process } => {
+                self.snapshot.scopes.iter().position(|scope| {
+                    scope.current == *process && (*process || scope.name == *name)
+                })
+            }
+            _ => None,
+        }
     }
 
     fn pin_scope(&mut self, index: usize) {
@@ -917,6 +948,9 @@ impl App {
 
     fn namespace_focus(&self, index: usize) -> CanvasFocus {
         let scope = &self.snapshot.scopes[index];
+        if scope.host {
+            return CanvasFocus::Host(scope.name.clone());
+        }
         CanvasFocus::Namespace {
             name: scope.name.clone(),
             process: scope.current,
@@ -959,6 +993,11 @@ impl App {
     fn set_shared_scope(&mut self, focus: Option<CanvasFocus>) {
         self.canvas_focus = focus.unwrap_or_default();
         let target = match &self.canvas_focus {
+            CanvasFocus::Host(name) => self
+                .snapshot
+                .scopes
+                .iter()
+                .position(|scope| scope.host && scope.name == *name),
             CanvasFocus::Namespace { name, process } => {
                 self.snapshot.scopes.iter().position(|scope| {
                     scope.current == *process && (*process || scope.name == *name)
@@ -988,7 +1027,7 @@ impl App {
 
     fn canvas_scope_name(&self) -> Option<&str> {
         match self.topology_focus() {
-            CanvasFocus::Namespace { .. } => self
+            CanvasFocus::Namespace { .. } | CanvasFocus::Host(_) => self
                 .pinned_namespace()
                 .map(|index| self.snapshot.scopes[index].name.as_str()),
             CanvasFocus::Group(name) => Some(name),
@@ -999,7 +1038,7 @@ impl App {
     fn scope_view(&self) -> diagram::ScopeView<'_> {
         match self.topology_focus() {
             CanvasFocus::Overview => diagram::ScopeView::All,
-            CanvasFocus::Namespace { .. } => self
+            CanvasFocus::Namespace { .. } | CanvasFocus::Host(_) => self
                 .pinned_namespace()
                 .map_or(diagram::ScopeView::All, diagram::ScopeView::Namespace),
             CanvasFocus::Group(name) => diagram::ScopeView::Group(name),
@@ -1008,6 +1047,15 @@ impl App {
 
     fn rebuild_diagram(&mut self) {
         let resolve = |scope: &CanvasFocus| match scope {
+            CanvasFocus::Host(name)
+                if !self
+                    .snapshot
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.host && scope.name == *name) =>
+            {
+                CanvasFocus::Overview
+            }
             CanvasFocus::Namespace { name, process }
                 if !self.snapshot.scopes.iter().any(|scope| {
                     scope.current == *process && (*process || scope.name == *name)
@@ -1847,6 +1895,11 @@ impl App {
                     self.mode = Mode::Actions(wizard);
                 }
             }
+            Next::CreateHost(args) => {
+                if !self.execute_job(args, true) {
+                    self.mode = Mode::Actions(wizard);
+                }
+            }
             Next::GroupEdit { name, create } => {
                 let result = if create
                     && self
@@ -1950,9 +2003,15 @@ impl App {
             namespace: namespace.into(),
             interface: interface.into(),
         };
-        let namespace = |scope: &Scope| Component::Namespace {
-            name: scope.name.clone(),
-            process: scope.current,
+        let namespace = |scope: &Scope| {
+            if scope.host {
+                Component::Host(scope.name.clone())
+            } else {
+                Component::Namespace {
+                    name: scope.name.clone(),
+                    process: scope.current,
+                }
+            }
         };
         match &self.selected {
             Node::Link(name) if scope_filter.contains(self.scope()) => {
@@ -2123,30 +2182,35 @@ impl App {
     fn scope_choices(&self) -> Vec<(Option<CanvasFocus>, String)> {
         let mut choices = vec![
             (None, "Follow shared scope".into()),
-            (Some(CanvasFocus::Overview), "All namespaces".into()),
+            (
+                Some(CanvasFocus::Overview),
+                if self.snapshot.scopes.iter().any(|scope| scope.host) {
+                    "All namespaces & hosts".into()
+                } else {
+                    "All namespaces".into()
+                },
+            ),
         ];
         for group in namespaces::hierarchy(&self.snapshot.scopes, &self.folders.names) {
             group.visit(0, &mut |entry, depth| {
                 let scope = if let Some(index) = entry.scope {
-                    let scope = &self.snapshot.scopes[index];
-                    CanvasFocus::Namespace {
-                        name: scope.name.clone(),
-                        process: scope.current,
-                    }
+                    self.namespace_focus(index)
                 } else {
                     CanvasFocus::Group(entry.name.clone())
                 };
+                let host = matches!(scope, CanvasFocus::Host(_));
                 choices.push((
                     Some(scope),
                     format!(
-                        "{}{}{}",
+                        "{}{}{}{}",
                         "  ".repeat(depth),
                         if entry.children.is_empty() {
                             ""
                         } else {
                             "▾ "
                         },
-                        entry.label
+                        entry.label,
+                        if host { "  (host)" } else { "" }
                     ),
                 ));
             });
@@ -2818,7 +2882,11 @@ fn main() -> io::Result<()> {
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--help" | "-h" => {
-                println!("vis-virt-net [--sudo] [--namespace NAME] [--demo] [--snapshot] [--no-recording]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n  --no-recording      start with automatic packet logging paused\n\nRoot privileges are required.");
+                println!("vis-virt-net [--sudo] [--namespace NAME] [--demo] [--snapshot] [--no-recording]\n  --sudo            authenticate with sudo before starting\n  --namespace NAME  select a named scope at startup\n  --demo            built-in read-only topology\n  --snapshot        print JSON inventory and exit\n  --no-recording      start with automatic packet logging paused\n  --version         print the installed version\n\nRoot privileges are required.");
+                return Ok(());
+            }
+            "--version" | "-V" => {
+                println!("vis-virt-net {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--demo" => demo = true,

@@ -22,6 +22,10 @@ Requires Linux and `iproute2`. Install `ping` for connectivity checks and `tcpdu
 - `F7`: traffic; `F6`: capture; `F4`: export
 - `r`: refresh; `q`: quit
 
+## Virtual hosts
+
+Use `c` → **Host** → **Create host** to create a standalone network device backed by a named Linux network namespace. Its loopback is enabled automatically. Create a veth pair to connect a host port to another host, a namespace, or a bridge port. Select the host or one of its ports to configure IP addresses, routes, and ping tests using the existing actions. Host types are preserved across application restarts.
+
 ## Build and test
 
 Install a stable Rust toolchain, then run:

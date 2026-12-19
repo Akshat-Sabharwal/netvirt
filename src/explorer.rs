@@ -48,14 +48,20 @@ pub fn rows(
         Node::Namespace,
         Line::from(vec![
             Span::styled(scope.name.clone(), theme::HEADING),
-            muted(if scope.current {
+            muted(if scope.host {
+                "  host"
+            } else if scope.current {
                 "  process namespace"
             } else {
                 "  namespace"
             }),
         ]),
     );
-    let mut links = Branch::section(Node::Links, "Interfaces", scope.links.len());
+    let mut links = Branch::section(
+        Node::Links,
+        if scope.host { "Ports" } else { "Interfaces" },
+        scope.links.len(),
+    );
     links.children = scope
         .links
         .iter()
@@ -85,7 +91,11 @@ pub fn rows(
 
     let mut other = Branch::section(
         Node::Neighbors,
-        "Other namespaces",
+        if snapshot.scopes.iter().any(|scope| scope.host) {
+            "Other devices"
+        } else {
+            "Other namespaces"
+        },
         snapshot
             .scopes
             .iter()
@@ -144,7 +154,14 @@ fn namespace_branch(
     };
     Some(Branch {
         node,
-        label: Line::from(vec![Span::raw(group.label.clone()), annotation]),
+        label: Line::from(vec![
+            Span::raw(if candidate.is_some_and(|scope| scope.host) {
+                format!("▣ {}", group.label)
+            } else {
+                group.label.clone()
+            }),
+            annotation,
+        ]),
         children,
     })
 }

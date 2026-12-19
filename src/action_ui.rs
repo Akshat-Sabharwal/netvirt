@@ -34,6 +34,7 @@ pub(super) enum Next {
     Stay,
     Close,
     Run(Vec<String>),
+    CreateHost(Vec<String>),
     GroupEdit { name: String, create: bool },
     Output,
 }
@@ -72,6 +73,11 @@ impl Wizard {
     }
 
     fn scopes<'a>(&self, scopes: &'a [Scope]) -> Vec<&'a Scope> {
+        if matches!(self.scope_filter, Some(crate::CanvasFocus::Host(_)))
+            && matches!(&self.stage, Stage::Options(form) if form.action == Action::CreateVeth)
+        {
+            return scopes.iter().collect();
+        }
         scopes
             .iter()
             .filter(|scope| {
@@ -94,11 +100,13 @@ impl Wizard {
     }
 
     fn needs_group_leaf(&self, form: &Form) -> bool {
-        matches!(form.action, Action::CreateNamespace | Action::CreateGroup)
-            && self.namespace_prefix.as_deref().is_some_and(|prefix| {
-                !form.values[0].trim().starts_with(prefix)
-                    || form.values[0].trim().len() == prefix.len()
-            })
+        matches!(
+            form.action,
+            Action::CreateNamespace | Action::CreateHost | Action::CreateGroup
+        ) && self.namespace_prefix.as_deref().is_some_and(|prefix| {
+            !form.values[0].trim().starts_with(prefix)
+                || form.values[0].trim().len() == prefix.len()
+        })
     }
 
     fn activate(&mut self, scope: &Scope, scopes: &[&Scope], link: &str) -> Next {
@@ -121,7 +129,10 @@ impl Wizard {
                         }
                     }
                 }
-                if matches!(form.action, Action::CreateNamespace | Action::CreateGroup) {
+                if matches!(
+                    form.action,
+                    Action::CreateNamespace | Action::CreateHost | Action::CreateGroup
+                ) {
                     if let Some(prefix) = &self.namespace_prefix {
                         form.values[0].clone_from(prefix);
                     }
@@ -142,7 +153,11 @@ impl Wizard {
                     };
                 }
                 if let Ok(args) = form.build_in(scope, scopes) {
-                    return Next::Run(args);
+                    return if form.action == Action::CreateHost {
+                        Next::CreateHost(args)
+                    } else {
+                        Next::Run(args)
+                    };
                 }
             }
         }
@@ -453,8 +468,16 @@ fn form_suggestions(
                 })
                 .collect()
         }
-        "Namespace name" | "Group name" => {
-            let stem = if prefix.is_empty() { "lab" } else { prefix };
+        "Namespace name" | "Group name" | "Host name" => {
+            let stem = if prefix.is_empty() {
+                if form.action == Action::CreateHost {
+                    "host"
+                } else {
+                    "lab"
+                }
+            } else {
+                prefix
+            };
             (1..=5)
                 .map(|n| format!("{stem}{n}"))
                 .filter(|name| scopes.iter().all(|scope| scope.name != *name))

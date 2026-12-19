@@ -3,8 +3,10 @@ use crate::{model::Scope, system};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     CreateNamespace,
+    CreateHost,
     CreateGroup,
     DeleteNamespace,
+    DeleteHost,
     DeleteGroup,
     CreateVeth,
     CreateBridge,
@@ -85,6 +87,7 @@ impl Verb {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
     Namespace,
+    Host,
     Interface,
     Bridge,
     Address,
@@ -97,6 +100,7 @@ impl Resource {
     pub fn tile(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Namespace => ("◆", "Namespace", "Isolated network stack"),
+            Self::Host => ("▤", "Host", "Virtual network endpoint"),
             Self::Interface => ("●", "Interface", "Local Ethernet and virtual links"),
             Self::Bridge => ("▣", "Bridge", "Layer 2 switch and its ports"),
             Self::Address => ("◦", "IP address", "IPv4 or IPv6 addressing"),
@@ -164,6 +168,7 @@ pub const OPERATIONS: &[Operation] = &[
         "Create bridge",
         "Create a software Ethernet switch. Attach interfaces to add ports."
     ),
+    operation!(CreateHost, Create, Host, "Create host", "Create a virtual host with an isolated network stack and enabled loopback. Connect its ports using veth pairs."),
     operation!(
         AddAddress,
         Add,
@@ -291,6 +296,7 @@ pub const OPERATIONS: &[Operation] = &[
         "Delete policy rule",
         "Remove the rule that exactly matches the entered priority, selectors, and table."
     ),
+    operation!(DeleteHost, Remove, Host, "Delete host", "Remove the virtual host and its named network namespace."),
     operation!(
         Ping,
         Inspect,
@@ -342,6 +348,7 @@ pub enum Input {
     Text,
     Namespace,
     NamedNamespace,
+    Host,
     Interface,
     Bridge,
     Choice(&'static [(&'static str, &'static str)]),
@@ -351,7 +358,12 @@ impl Input {
     pub fn is_text(self) -> bool {
         matches!(
             self,
-            Self::Text | Self::Interface | Self::Bridge | Self::Namespace | Self::NamedNamespace
+            Self::Text
+                | Self::Interface
+                | Self::Bridge
+                | Self::Namespace
+                | Self::NamedNamespace
+                | Self::Host
         )
     }
 }
@@ -476,6 +488,24 @@ impl Form {
                 },
                 &[""],
             ),
+            CreateHost => {
+                (
+                    const {
+                        &[field("Host name", "Enter a unique host name. Use periods to place it in a namespace group.", Text)]
+                    },
+                    &[""],
+                )
+            }
+            DeleteHost => (
+                const {
+                    &[field(
+                        "Host name",
+                        "Choose the virtual host to delete.",
+                        Host,
+                    )]
+                },
+                &[if scope.host { ns } else { "" }],
+            ),
             CreateGroup | DeleteGroup => (
                 const {
                     &[field(
@@ -517,7 +547,7 @@ impl Form {
                         ),
                     ]
                 },
-                &["veth-a", ns, "veth-b", ns],
+                &[if scope.host { "eth0" } else { "veth-a" }, ns, "veth-b", ns],
             ),
             CreateBridge => (const { &[LINK_NAME] }, &["br0"]),
             CreateDummy => (const { &[LINK_NAME] }, &["dummy0"]),
@@ -683,12 +713,18 @@ impl Form {
                 .iter()
                 .map(|(value, label)| (value.to_string(), label.to_string()))
                 .collect(),
-            Namespace | NamedNamespace => scopes
+            Namespace | NamedNamespace | Host => scopes
                 .iter()
-                .filter(|scope| matches!(field.input, Namespace) || !scope.current)
+                .filter(|scope| match field.input {
+                    Host => scope.host && !scope.current,
+                    NamedNamespace => !scope.current,
+                    _ => true,
+                })
                 .map(|scope| {
                     let label = if scope.current {
                         format!("{} (process)", scope.name)
+                    } else if scope.host {
+                        format!("{} (host)", scope.name)
                     } else {
                         scope.name.clone()
                     };
@@ -787,7 +823,18 @@ impl Form {
         {
             return Err("Choose an existing namespace in scope".into());
         }
-        if matches!(self.action, CreateNamespace | CreateGroup | DeleteGroup) {
+        if self.action == DeleteHost
+            && !draft
+            && !scopes
+                .iter()
+                .any(|s| s.host && !s.current && s.name == self.values[0])
+        {
+            return Err("Choose an existing host in scope".into());
+        }
+        if matches!(
+            self.action,
+            CreateNamespace | CreateHost | CreateGroup | DeleteGroup
+        ) {
             return self.arguments(scope, scopes, draft);
         }
         if scopes.is_empty() && !draft {
@@ -874,10 +921,10 @@ impl Form {
             CreateGroup | DeleteGroup => {
                 return Err("Namespace groups are managed in the workspace".into())
             }
-            CreateNamespace | DeleteNamespace => vec![
+            CreateNamespace | CreateHost | DeleteNamespace | DeleteHost => vec![
                 "ip".into(),
                 "netns".into(),
-                if self.action == CreateNamespace {
+                if matches!(self.action, CreateNamespace | CreateHost) {
                     "add"
                 } else {
                     "delete"
@@ -1156,6 +1203,9 @@ impl Form {
         };
         if a.iter().any(|x| x.contains('\0')) {
             return Err("NUL is not allowed".into());
+        }
+        if self.action == CreateHost && !draft {
+            crate::namespaces::validate_folder(&a[3])?;
         }
         Ok(a)
     }

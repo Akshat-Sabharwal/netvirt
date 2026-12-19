@@ -61,7 +61,7 @@ const TOPICS: &[Topic] = &[
         ("Find a shortcut", "Press ? for the categorized key reference. Scroll with the arrows or Page Up/Down. Home and End jump to the start and end, and Escape closes it."),
     ] },
     Topic { group: "Workflows", title: "Build and inspect a lab", sections: &[
-        ("Create the workspace", "Open Create and choose Namespace. Use dotted names for groups. Use Create namespace group for an empty folder. Select the scope to see the lab’s descendants."),
+        ("Create the workspace", "Choose Create → Namespace to build a network stack or Create → Host for a standalone virtual device. Use dotted names for groups. Use Create namespace group for an empty folder. Select the scope to see the lab’s descendants."),
         ("Build and verify", "Choose Create → Interface → Create veth pair. Fill in both endpoint names and namespaces. Use Set link state and Add address to configure them. Inspect the result in Topology and Explorer, then use the Ping action from the appropriate pane scope."),
     ] },
     Topic { group: "Workflows", title: "Trace and save traffic", sections: &[

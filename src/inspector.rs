@@ -68,7 +68,7 @@ pub(super) fn describe_in(app: &App, scope: &Scope, selected: &Node) -> Descript
             lines
         }
         Node::Links => {
-            let mut lines = heading("Interfaces", &scope.name);
+            let mut lines = heading(if scope.host { "Ports" } else { "Interfaces" }, &scope.name);
             lines.extend(scope.links.iter().map(|link| {
                 let state = if link.admin_up { "UP" } else { "DOWN" };
                 let mut line = property(&link.name, &link.kind);
@@ -117,9 +117,18 @@ pub(super) fn describe_in(app: &App, scope: &Scope, selected: &Node) -> Descript
             .map(|entry| rule_details(entry, &scope.name, app.raw))
             .unwrap_or_default(),
         Node::Neighbors => {
+            let hosts = app.snapshot.scopes.iter().any(|scope| scope.host);
             let mut lines = heading(
-                "Other namespaces",
-                "Select a namespace to inspect it. Enter opens its topology.",
+                if hosts {
+                    "Other devices"
+                } else {
+                    "Other namespaces"
+                },
+                if hosts {
+                    "Select a host or namespace to inspect it. Enter opens its topology."
+                } else {
+                    "Select a namespace to inspect it. Enter opens its topology."
+                },
             );
             lines.extend(
                 app.snapshot
@@ -134,7 +143,9 @@ pub(super) fn describe_in(app: &App, scope: &Scope, selected: &Node) -> Descript
                     .map(|other| {
                         property(
                             &other.name,
-                            if other.available {
+                            if other.available && other.host {
+                                "host"
+                            } else if other.available {
                                 "available"
                             } else {
                                 "inaccessible"
@@ -157,17 +168,46 @@ fn heading(title: &str, subtitle: &str) -> Vec<Line<'static>> {
 }
 
 fn namespace_details(scope: &Scope, app: &App) -> Vec<Line<'static>> {
-    let mut lines = heading("Network namespace", &scope.name);
+    let mut lines = heading(
+        if scope.host {
+            "Virtual host"
+        } else {
+            "Network namespace"
+        },
+        &scope.name,
+    );
     if app.raw {
         lines.extend(json_lines(scope));
         return lines;
     }
     lines.extend([
-        property("Handle", if scope.current { "process" } else { "named" }),
-        property("Interfaces", scope.links.len().to_string()),
+        property(
+            if scope.host { "Backend" } else { "Handle" },
+            if scope.host {
+                "network namespace"
+            } else if scope.current {
+                "process"
+            } else {
+                "named"
+            },
+        ),
+        property(
+            if scope.host { "Ports" } else { "Interfaces" },
+            scope.links.len().to_string(),
+        ),
         property("Routes", scope.routes.len().to_string()),
         property("Policy rules", scope.rules.len().to_string()),
     ]);
+    if scope.host {
+        for link in &scope.links {
+            section(&mut lines, &link.name);
+            lines.extend(
+                link.addresses
+                    .iter()
+                    .map(|address| Line::from(field_value("local", address))),
+            );
+        }
+    }
     if let Some(error) = &scope.error {
         lines.push(Line::raw(""));
         lines.push(Line::styled(

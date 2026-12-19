@@ -6,6 +6,8 @@ use std::collections::HashMap;
 pub struct Scope {
     pub name: String,
     pub current: bool,
+    #[serde(default)]
+    pub host: bool,
     pub available: bool,
     pub error: Option<String>,
     pub links: Vec<Link>,
@@ -252,6 +254,7 @@ pub fn demo() -> Snapshot {
     };
     let orange = Scope {
         name: "orange".into(),
+        host: true,
         available: true,
         links: parse_links(
             r#"[

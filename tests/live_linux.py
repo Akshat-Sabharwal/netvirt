@@ -70,6 +70,67 @@ class Terminal:
         run((*self.prefix, "kill-server"), capture_output=True, timeout=5)
 
 
+def virtual_hosts(container):
+    def host(*args):
+        return checked("docker", "exec", container, *args)
+
+    def inventory():
+        return json.loads(host("/vis-virt-net", "--snapshot"))
+
+    def scope(name):
+        return next(item for item in inventory()["scopes"] if item["name"] == name)
+
+    with TemporaryDirectory(prefix="vis-virt-net-hosts-") as folder:
+        terminal = Terminal(Path(folder) / "terminal.sock", ["docker", "exec", "-it", container,
+                                                              "/vis-virt-net", "--no-recording"])
+        try:
+            terminal.expect("Inventory updated")
+            for name in ("pc1", "pc2"):
+                terminal.keys("c")
+                terminal.expect("Choose the type of resource", "Host")
+                terminal.keys("Right", "Right", "Right", "Enter")
+                terminal.expect("Create host")
+                terminal.keys("Enter")
+                terminal.expect("Host name")
+                terminal.text(name)
+                terminal.keys("Enter")
+                terminal.expect(f"Host  {name}", "Command finished")
+                assert scope(name)["host"] and scope(name)["links"][0]["admin_up"]
+            host("ip", "link", "add", "name", "eth0", "netns", "pc1", "type", "veth",
+                 "peer", "name", "eth0", "netns", "pc2")
+            for name, address in (("pc1", "10.84.0.1/24"), ("pc2", "10.84.0.2/24")):
+                host("ip", "-n", name, "address", "add", address, "dev", "eth0")
+                host("ip", "-n", name, "link", "set", "eth0", "up")
+            assert "1 received" in host("ip", "netns", "exec", "pc1", "ping", "-c", "1", "-W", "2", "10.84.0.2")
+            assert any({edge["a_scope"], edge["b_scope"]} == {"pc1", "pc2"} for edge in inventory()["edges"])
+            terminal.expect("▣ pc1", "▣ pc2", "eth0")
+            terminal.keys("q")
+        finally:
+            terminal.close()
+
+        restored = Terminal(Path(folder) / "restored.sock", ["docker", "exec", "-it", container,
+                                                              "/vis-virt-net", "--no-recording", "--namespace", "pc1"])
+        try:
+            restored.expect("Host  pc1", "Virtual host", "eth0")
+            restored.keys("d")
+            restored.expect("Choose the type of resource", "Host")
+            restored.keys(*(["Right"] * 5), "Enter")
+            restored.expect("Delete host")
+            restored.keys("Enter")
+            restored.expect("ip netns delete pc1")
+            restored.keys("Enter")
+            restored.expect("Namespace  current", "Command finished")
+            restored.keys("q")
+        finally:
+            restored.close()
+
+    host("ip", "netns", "add", "pc1")
+    assert not scope("pc1")["host"]
+    for name in ("pc1", "pc2"):
+        host("ip", "netns", "delete", name)
+    print("PASS standalone hosts, veth connectivity, saved host type, deletion, and namespace name reuse")
+
+
 def workspace(container):
     def host(*args):
         return checked("docker", "exec", container, *args)
@@ -571,6 +632,7 @@ def main():
         *options, "--entrypoint", "/bin/sleep", args.image, "300",
     ).strip()
     try:
+        virtual_hosts(container)
         workspace(container)
     finally:
         checked("docker", "stop", "--timeout", "2", container)

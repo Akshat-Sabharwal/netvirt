@@ -138,7 +138,7 @@ struct Card {
     bounds: Rect,
     label: String,
     target: usize,
-    links: u16,
+    links: Vec<usize>,
     stack: bool,
 }
 
@@ -222,8 +222,12 @@ impl Layout<'_> {
         let scope = group.scope.map(|id| &self.snapshot.scopes[id]);
         let links: Vec<_> = scope
             .into_iter()
-            .flat_map(|scope| &scope.links)
-            .filter(|link| {
+            .flat_map(|scope| scope.links.iter().enumerate())
+            .filter(|(_, link)| {
+                if scope.is_some_and(|scope| scope.host) && !self.scoped && link.kind == "loopback"
+                {
+                    return false;
+                }
                 detail > Detail::Outline
                     || self
                         .connected
@@ -258,11 +262,15 @@ impl Layout<'_> {
             bounds: Rect::new(x, y, w, own_height),
             label: group.label.clone(),
             target,
-            links: if detail > Detail::Outline { rows } else { 0 },
+            links: if detail > Detail::Outline {
+                links.iter().map(|(index, _)| *index).collect()
+            } else {
+                Vec::new()
+            },
             stack,
         });
         if let (Some(scope_index), Some(scope)) = (group.scope, scope) {
-            for (row, link) in links.into_iter().enumerate() {
+            for (row, (_, link)) in links.into_iter().enumerate() {
                 let y = y + top + stack_gap + row as u16 * spacing.pitch;
                 if detail > Detail::Outline {
                     self.diagram.targets.push((
@@ -391,7 +399,7 @@ impl Layout<'_> {
                 .targets
                 .iter_mut()
                 .skip(card.target)
-                .take(usize::from(card.links) + 1 + if card.stack { 3 } else { 0 })
+                .take(card.links.len() + 1 + if card.stack { 3 } else { 0 })
             {
                 point.x += x;
             }
@@ -506,6 +514,17 @@ impl Diagram {
         let detail = zoom.detail();
         let tree = namespaces::hierarchy(&snapshot.scopes, folders);
         let roots = match view {
+            ScopeView::Namespace(index)
+                if snapshot.scopes.get(index).is_some_and(|scope| scope.host) =>
+            {
+                Group::for_scope(&tree, index)
+                    .into_iter()
+                    .map(|mut group| {
+                        group.children.clear();
+                        group
+                    })
+                    .collect()
+            }
             ScopeView::Namespace(index) => flatten_scope(Group::for_scope(&tree, index)),
             ScopeView::Group(name) => flatten_scope(Group::find(&tree, name)),
             ScopeView::All => tree,
@@ -559,7 +578,8 @@ impl Diagram {
                 let spacing = &layout.diagram.spacing;
                 let mut width = spacing.width;
                 group.visit(0, &mut |entry, depth| {
-                    let title = (Line::raw(&entry.label).width() + 4)
+                    let host = entry.scope.is_some_and(|index| snapshot.scopes[index].host);
+                    let title = (Line::raw(&entry.label).width() + 4 + if host { 2 } else { 0 })
                         .min(usize::from(spacing.title_limit))
                         as u16;
                     width = width.max(title.max(spacing.width) + 2 * indent * depth as u16);
@@ -825,7 +845,8 @@ impl Diagram {
                 theme::BORDER
             },
         );
-        surface.outline(bounds, border);
+        let host = scope.is_some_and(|scope| scope.host);
+        surface.outline(bounds, border, host);
         let flag = match scope {
             Some(scope) if detail >= Detail::Interfaces && scope.current => " ◉",
             Some(scope) if detail >= Detail::Interfaces && !scope.available => " !",
@@ -833,7 +854,14 @@ impl Diagram {
             _ => "",
         };
         let width = bounds.width - 2;
-        let label = compact_label(&card.label, usize::from(width - 2));
+        let label = if host {
+            format!(
+                "▣ {}",
+                compact_label(&card.label, usize::from(width.saturating_sub(4).max(1)))
+            )
+        } else {
+            compact_label(&card.label, usize::from(width - 2))
+        };
         let flag = if Line::raw(&label).width() + Line::raw(flag).width() + 2 <= usize::from(width)
         {
             flag
@@ -875,7 +903,7 @@ impl Diagram {
                 } else {
                     short.into()
                 };
-                let id = card.target + usize::from(card.links) + 1 + offset;
+                let id = card.target + card.links.len() + 1 + offset;
                 surface.hit(cell, id);
                 let margin = (cell.width.saturating_sub(label.len() as u16)) / 2;
                 surface.text(
@@ -885,11 +913,14 @@ impl Diagram {
                 );
             }
         }
-        for (row, link) in scope.links.iter().enumerate().take(usize::from(card.links)) {
+        for (row, &link_index) in card.links.iter().enumerate() {
+            let link = &scope.links[link_index];
             let id = card.target + row + 1;
             let y = self.targets[id].0.y;
             let inset = spacing.inset + 1;
-            let node = if detail == Detail::Ports {
+            let node = if host {
+                Rect::new(x + 1, y, bounds.width - 2, 1)
+            } else if detail == Detail::Ports {
                 Rect::new(x + (bounds.width - 3) / 2, y, 3, 1)
             } else {
                 Rect::new(x + inset, y, bounds.width - 2 * inset, 1)
@@ -902,12 +933,14 @@ impl Diagram {
             } else {
                 border
             };
-            for (column, glyph) in [(node.x, "["), (node.right() - 1, "]")] {
-                surface.text(
-                    Rect::new(column, y, 1, 1),
-                    Line::styled(glyph, outline),
-                    None,
-                );
+            if !host {
+                for (column, glyph) in [(node.x, "["), (node.right() - 1, "]")] {
+                    surface.text(
+                        Rect::new(column, y, 1, 1),
+                        Line::styled(glyph, outline),
+                        None,
+                    );
+                }
             }
             let state = if link.admin_up {
                 link.operstate.as_str()
@@ -933,8 +966,9 @@ impl Diagram {
             } else {
                 Style::default()
             };
+            let inset = u16::from(!host);
             surface.text(
-                Rect::new(node.x + 1, y, node.width - 2, 1),
+                Rect::new(node.x + inset, y, node.width - inset * 2, 1),
                 label,
                 Some(self.mark(id, selected, style)),
             );
@@ -1064,11 +1098,19 @@ impl Surface<'_, '_> {
         }
     }
 
-    fn outline(&mut self, bounds: Rect, style: Style) {
-        let middle = "─".repeat(usize::from(bounds.width - 2));
+    fn outline(&mut self, bounds: Rect, style: Style, host: bool) {
+        let (top_left, top_right, bottom_left, bottom_right, horizontal, vertical) = if host {
+            ('╔', '╗', '╚', '╝', "═", "║")
+        } else {
+            ('╭', '╮', '╰', '╯', "─", "│")
+        };
+        let middle = horizontal.repeat(usize::from(bounds.width - 2));
         for (y, text) in [
-            (bounds.y, format!("╭{middle}╮")),
-            (bounds.bottom() - 1, format!("╰{middle}╯")),
+            (bounds.y, format!("{top_left}{middle}{top_right}")),
+            (
+                bounds.bottom() - 1,
+                format!("{bottom_left}{middle}{bottom_right}"),
+            ),
         ] {
             self.text(
                 Rect::new(bounds.x, y, bounds.width, 1),
@@ -1081,7 +1123,7 @@ impl Surface<'_, '_> {
             if let Some((visible, _)) = self.clip(side) {
                 for point in visible.positions() {
                     self.frame.buffer_mut()[point]
-                        .set_symbol("│")
+                        .set_symbol(vertical)
                         .set_style(style);
                 }
             }

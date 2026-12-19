@@ -2,9 +2,42 @@ use crate::model::Scope;
 use std::{
     collections::BTreeSet,
     fs, io,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+
+const HOSTS: &str = "/var/lib/vis-virt-net/hosts";
+
+// Bind the presentation to a particular namespace, even if its name is reused.
+pub(super) fn host_identity(name: &str) -> io::Result<String> {
+    validate_folder(name).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let metadata = fs::metadata(Path::new("/var/run/netns").join(name))?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    Ok(format!(
+        "{} {} {} {} {}",
+        boot.trim(),
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ))
+}
+
+pub(super) fn is_host(name: &str) -> bool {
+    validate_folder(name).is_ok()
+        && fs::read_to_string(Path::new(HOSTS).join(name))
+            .is_ok_and(|saved| host_identity(name).is_ok_and(|identity| saved == identity))
+}
+
+pub(super) fn save_host(name: &str, identity: &str) -> io::Result<()> {
+    if host_identity(name)? != identity {
+        return Err(io::Error::other(
+            "The network namespace changed during host creation",
+        ));
+    }
+    fs::create_dir_all(HOSTS)?;
+    fs::write(Path::new(HOSTS).join(name), identity)
+}
 
 #[derive(Default)]
 pub(super) struct Folders {
@@ -123,32 +156,33 @@ pub(super) fn hierarchy(scopes: &[Scope], folders: &BTreeSet<String>) -> Vec<Gro
                 literal: true,
             });
         } else {
-            insert(&mut roots, "", &scope.name, Some(index));
+            insert(&mut roots, "", &scope.name, Some(index), scope.host);
         }
     }
     for name in folders {
-        insert(&mut roots, "", name, None);
+        insert(&mut roots, "", name, None, false);
     }
     roots
 }
 
-fn insert(groups: &mut Vec<Group>, prefix: &str, name: &str, index: Option<usize>) {
+fn insert(groups: &mut Vec<Group>, prefix: &str, name: &str, index: Option<usize>, host: bool) {
     let (label, rest) = name.split_once('.').unwrap_or((name, ""));
     let full = if prefix.is_empty() {
         label.into()
     } else {
         format!("{prefix}.{label}")
     };
+    let literal = host && rest.is_empty();
     let position = groups
         .iter()
-        .position(|group| !group.literal && group.name == full)
+        .position(|group| !literal && !group.literal && group.name == full)
         .unwrap_or_else(|| {
             groups.push(Group {
                 name: full.clone(),
                 label: label.into(),
                 scope: None,
                 children: Vec::new(),
-                literal: false,
+                literal,
             });
             groups.len() - 1
         });
@@ -158,7 +192,7 @@ fn insert(groups: &mut Vec<Group>, prefix: &str, name: &str, index: Option<usize
             group.scope = index;
         }
     } else {
-        insert(&mut group.children, &full, rest, index);
+        insert(&mut group.children, &full, rest, index, host);
     }
 }
 
