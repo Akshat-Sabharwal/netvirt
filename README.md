@@ -1,6 +1,6 @@
 # netvirt
 
-A Linux terminal workspace for viewing and managing network namespaces, interfaces, routes, and packet captures.
+A Linux terminal workspace for network namespaces, virtual hosts, interfaces, routes, and packet captures.
 
 ## Install
 
@@ -26,7 +26,11 @@ Requires Linux and `iproute2`. Install `ping` for connectivity checks and `tcpdu
 
 ## Virtual hosts
 
-Use `c` → **Host** → **Create host** to create a standalone network device backed by a named Linux network namespace. Its loopback is enabled automatically. Create a veth pair to connect a host port to another host, a namespace, or a bridge port. Select the host or one of its ports to configure IP addresses, routes, and ping tests using the existing actions. Host types are preserved across application restarts.
+- Create a host with `c` → **Host** → **Create host**.
+- Each host has a dedicated network namespace and enabled loopback.
+- Connect hosts to peers or bridge ports using veth pairs.
+- Configure IP addresses and routes, run ping, and capture traffic per host.
+- Host identities persist across application restarts.
 
 ## Build and test
 
@@ -38,3 +42,5 @@ cargo test --locked
 ```
 
 Packet history and workspace settings are stored in `/var/lib/netvirt`. Existing installations can continue using their data directory at `/var/lib/vis-virt-net`. Packet captures may contain sensitive data.
+
+[Changelog](CHANGELOG.md)

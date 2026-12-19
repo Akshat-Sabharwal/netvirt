@@ -32,6 +32,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -41,4 +42,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/*.tar.gz --generate-notes
+        run: |
+          awk -v tag="$TAG" '
+            $0 == "## " tag { found = 1; next }
+            /^## / && found { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          if grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"; then
+            printf '\n[Full changelog](https://github.com/%s/blob/%s/CHANGELOG.md)\n' "$GH_REPO" "$TAG" >> "$RUNNER_TEMP/release-notes.md"
+            gh release create "$TAG" dist/*.tar.gz --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$TAG" dist/*.tar.gz --generate-notes
+          fi
